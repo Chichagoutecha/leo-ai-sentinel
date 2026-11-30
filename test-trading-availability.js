@@ -93,6 +93,16 @@ test('account uncertainty, stale prices, incoherent positions, pending orders an
   const state = managed(); state.operations.old = { status: 'NEEDS_RECONCILIATION' };
   assert.ok(b.preflight(state, f.sell(), exitEvidence(), f.settings(), f.NOW).includes('PENDING_OR_UNCERTAIN_OPERATION'));
 });
+test('LIVE purchase allowlist does not veto a managed SELL, while it still blocks BUY', () => {
+  const h = riskHarness(); h.TRADE_ALLOWED_ASSETS.clear();
+  const sell = { decision: 'SELL', asset: 'TEST', confidence: 90, risk_check: 'passed' };
+  const result = h.riskController(sell, { availableCash: null }, { benchmark: null }, {}, { healthAgent: { circuitBreakerOpen: false } });
+  assert.equal(result.approved, true);
+  const buy = h.riskController({ ...sell, decision: 'BUY' }, {}, {}, {}, { healthAgent: { circuitBreakerOpen: false } });
+  assert.equal(buy.approved, false);
+  assert.equal(buy.vetoDetails[0].code, 'INSTRUMENT_NOT_ALLOWED');
+});
+
 test('normal SELL risk path is independent of entry budget, observer and benchmark, with no BUY analysis required', () => {
   const h = riskHarness(), d = { decision: 'SELL', asset: 'TEST', confidence: 90, risk_check: 'passed' };
   const agents = { healthAgent: { circuitBreakerOpen: false }, riskBudgetAgent: { newBuyBlocked: true, blocks: ['CASH'] } };
