@@ -13550,7 +13550,7 @@ function riskController(decision, portfolioResponse, marketData, trendSummary, f
     return hold("Valorisation SHADOW incomplète ou périmée; achat virtuel bloqué jusqu'à une couverture de prix suffisante", "failed", "SHADOW_VALUATION_INCOMPLETE");
   }
   if (!WATCHLIST[d.asset]) return hold("Actif absent du registre d'instruments", "failed", "INSTRUMENT_UNKNOWN");
-  if ((LIVE_TRADING_ENABLED || DEMO_TRADING_ENABLED) &&
+  if (d.decision === "BUY" && (LIVE_TRADING_ENABLED || DEMO_TRADING_ENABLED) &&
       (!TRADE_ALLOWED_ASSETS.has(d.asset) || !TRADE_ALLOWED_CATEGORIES.has(classifyAsset(d.asset, ASSET_RULES[d.asset])))) {
     return hold("Actif ou catégorie absent de la liste explicite d'achat autorisé", "failed", "INSTRUMENT_NOT_ALLOWED");
   }
