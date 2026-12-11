@@ -142,6 +142,9 @@ const { buildTraderExposureView, validateProposal: validateExposureProposal, pre
 const { createEligibilityClient, createEligibilityRegistry } = require('./etoro-instrument-eligibility');
 const { resolveTradingMode, liveBuyReady, demoBuyReady, liveBuyMaxOrderUsd, classifyAsset, buildUniverse, resolveTradeAllowlist, resolveAllowedCategories, parseExclusionReasons, analyzeLookThroughExposure, evaluateBuyPolicy } = require('./trade-universe-policy');
 const { buildPaperShadowScorecard } = require('./paper-shadow-accounting');
+const {
+  reportingNumber, readReportingNumber, summarizeValuation, summarizeStatement
+} = require('./performance-reporting');
 const traderAdvisory = require('./trader-advisory-policy');
 const { virtualFill } = require('./paper-shadow-execution');
 const traderShadow = require('./trader-shadow-experiment');
@@ -2826,7 +2829,7 @@ function applyPersistentState(state) {
   if (state.performanceBaseline && typeof state.performanceBaseline === "object") {
     runtimeState.performanceBaseline = state.performanceBaseline;
   }
-  if (state.lastPerformanceReport && typeof state.lastPerformanceReport === "object") {
+  if (state.lastPerformanceReport?.valuation) {
     runtimeState.lastPerformanceReport = state.lastPerformanceReport;
   }
   if (state.livePortfolioIdentity && typeof state.livePortfolioIdentity === "object") {
@@ -2921,7 +2924,11 @@ function applyPersistentState(state) {
   if (Array.isArray(state.antiOverfittingEvents)) runtimeState.antiOverfittingEvents = state.antiOverfittingEvents.slice(0, ANTI_OVERFITTING_HISTORY_LIMIT);
   if (Array.isArray(state.antiOverfittingLeaderboard)) runtimeState.antiOverfittingLeaderboard = state.antiOverfittingLeaderboard.slice(0, ANTI_OVERFITTING_HISTORY_LIMIT);
   if (state.lastAntiOverfittingReport && typeof state.lastAntiOverfittingReport === "object") runtimeState.lastAntiOverfittingReport = state.lastAntiOverfittingReport;
-  if (state.lastFoundationAgents) runtimeState.lastFoundationAgents = state.lastFoundationAgents;
+  if (state.lastFoundationAgents) {
+    runtimeState.lastFoundationAgents = {
+      ...state.lastFoundationAgents, livePerformanceAgent: runtimeState.lastPerformanceReport
+    };
+  }
   if (state.lastAgentCouncil && typeof state.lastAgentCouncil === "object") {
     runtimeState.lastAgentCouncil = state.lastAgentCouncil;
   }
@@ -5076,6 +5083,16 @@ function extractPortfolioSummary(portfolioResponse) {
     };
   });
 
+  const reportingPositions = positions.map((position, index) => {
+    const { asset, instrumentId } = openPositions[index];
+    return {
+      asset: asset === "UNKNOWN" && instrumentId ? `Instrument ${instrumentId}` : asset,
+      category: ASSET_RULES[asset]?.category || "UNKNOWN",
+      amount: readReportingNumber(position, ["amount", "Amount", "invested", "Invested"]),
+      profit: readReportingNumber(position, ["profit", "Profit", "netProfit", "NetProfit"])
+    };
+  });
+
   const openOrders = ordersForOpen.map(extractOrderSummary);
   const closeOrders = ordersForClose.map(extractOrderSummary);
   const openAssetLines = openPositions.map((position) => position.asset).filter((asset) => asset !== "UNKNOWN");
@@ -5171,6 +5188,13 @@ function extractPortfolioSummary(portfolioResponse) {
     categoryCounts,
     diversificationState,
     possibleCashOrCredit: clientPortfolio.credit ?? null,
+    reportingValuation: Array.isArray(clientPortfolio.positions) ? summarizeValuation({
+      positions: reportingPositions,
+      cash: reportingNumber(clientPortfolio.credit),
+      cashComparable: !ordersForOpen.length && !clientPortfolio.orders?.length,
+      source: clientPortfolio.paperMode ? "SENTINEL_PAPER" : "ETORO_PORTFOLIO_PNL",
+      observedAt: portfolioResponse?.fetchedAt ?? nowIso()
+    }) : null,
     availableCash,
     grossPositionValue: roundNumber(grossPositionValue, 4),
     totalTrackedValue: roundNumber(totalTrackedValue, 4),
@@ -7043,53 +7067,35 @@ function correlation(valuesA, valuesB) {
 }
 
 function performanceAttributionFromOpenPositions(portfolioSummary) {
-  const positions = Array.isArray(portfolioSummary?.aggregatedPositions)
-    ? portfolioSummary.aggregatedPositions
-    : [];
-  const byAsset = positions.map((position) => {
-    const invested = Number(position.totalAmount || 0);
-    const profit = Number(position.totalProfit || 0);
-    const estimatedValue = Number(position.estimatedValue ?? invested + profit);
-    return {
-      asset: position.asset,
-      category: position.category || ASSET_RULES[position.asset]?.category || "UNKNOWN",
-      invested: roundNumber(invested, 4),
-      unrealizedProfit: roundNumber(profit, 4),
-      estimatedValue: Number.isFinite(estimatedValue) ? roundNumber(estimatedValue, 4) : null,
-      returnPctOnInvested: invested > 0 ? roundNumber(profit / invested * 100, 4) : null,
-      contributionPctOfAccount: Number(portfolioSummary?.totalTrackedValue) > 0
-        ? roundNumber(profit / Number(portfolioSummary.totalTrackedValue) * 100, 4)
-        : null
-    };
-  }).sort((a, b) => Number(b.unrealizedProfit || 0) - Number(a.unrealizedProfit || 0));
-
-  const categoryMap = {};
-  for (const item of byAsset) {
-    const key = item.category || "UNKNOWN";
-    if (!categoryMap[key]) categoryMap[key] = { category: key, invested: 0, unrealizedProfit: 0, estimatedValue: 0 };
-    categoryMap[key].invested += Number(item.invested || 0);
-    categoryMap[key].unrealizedProfit += Number(item.unrealizedProfit || 0);
-    categoryMap[key].estimatedValue += Number(item.estimatedValue || 0);
-  }
-  const byCategory = Object.values(categoryMap).map((item) => ({
-    category: item.category,
-    invested: roundNumber(item.invested, 4),
-    unrealizedProfit: roundNumber(item.unrealizedProfit, 4),
-    estimatedValue: roundNumber(item.estimatedValue, 4),
-    returnPctOnInvested: item.invested > 0 ? roundNumber(item.unrealizedProfit / item.invested * 100, 4) : null
-  })).sort((a, b) => Number(b.unrealizedProfit || 0) - Number(a.unrealizedProfit || 0));
-
-  const totalInvested = byAsset.reduce((sum, item) => sum + Number(item.invested || 0), 0);
-  const totalUnrealizedProfit = byAsset.reduce((sum, item) => sum + Number(item.unrealizedProfit || 0), 0);
+  const valuation = portfolioSummary?.reportingValuation;
+  const byAsset = valuation?.byAsset || [];
+  const known = byAsset.filter((item) => item.unrealizedProfit !== null);
+  const unknown = byAsset.filter((item) => item.unrealizedProfit === null);
+  const ranked = [...known].sort((a, b) => b.unrealizedProfit - a.unrealizedProfit);
   return {
-    methodology: "Approximation fondée sur le P&L latent des positions ouvertes eToro; ce n'est pas une attribution Brinson complète.",
-    totalInvested: roundNumber(totalInvested, 4),
-    totalUnrealizedProfit: roundNumber(totalUnrealizedProfit, 4),
-    openPositionsReturnPct: totalInvested > 0 ? roundNumber(totalUnrealizedProfit / totalInvested * 100, 4) : null,
-    topContributors: byAsset.slice(0, PERFORMANCE_ATTRIBUTION_TOP_N),
-    bottomContributors: [...byAsset].sort((a, b) => Number(a.unrealizedProfit || 0) - Number(b.unrealizedProfit || 0)).slice(0, PERFORMANCE_ATTRIBUTION_TOP_N),
-    byCategory
+    methodology: "Attribution des positions ouvertes avec P&L fourni par la source du portefeuille.",
+    totalInvested: valuation?.invested ?? null,
+    totalUnrealizedProfit: valuation?.unrealizedProfit ?? null,
+    openPositionsReturnPct: valuation?.returnPctOnInvested ?? null,
+    topContributors: ranked.slice(0, PERFORMANCE_ATTRIBUTION_TOP_N),
+    bottomContributors: [...ranked].reverse().slice(0, PERFORMANCE_ATTRIBUTION_TOP_N),
+    unranked: unknown,
+    byCategory: valuation?.byCategory || []
   };
+}
+
+function publicPerformanceBaseline(baseline) {
+  if (!baseline) return null;
+  const { equity, reportingEquity, reportingCreatedAt, reportingBenchmarkPrice, ...details } = baseline;
+  return {
+    ...details, createdAt: reportingCreatedAt ?? null, equity: reportingEquity ?? null,
+    benchmarkPrice: reportingBenchmarkPrice ?? null
+  };
+}
+
+function publicPerformanceSnapshot(point) {
+  const { equity, reportingEquity, ...details } = point;
+  return { ...details, equity: reportingEquity };
 }
 
 function ensurePerformanceBaseline(portfolioSummary, marketSummary, source = "runtime") {
@@ -7124,7 +7130,15 @@ function ensurePerformanceBaseline(portfolioSummary, marketSummary, source = "ru
     runtimeState.performanceBaseline.benchmarkPriceSetAt = nowIso();
     scheduleSave();
   }
-  return runtimeState.performanceBaseline;
+  const baseline = runtimeState.performanceBaseline;
+  const reportingEquity = portfolioSummary?.reportingValuation?.equity;
+  if (Number.isFinite(reportingEquity) && !Number.isFinite(baseline.reportingEquity)) {
+    baseline.reportingEquity = reportingEquity;
+    baseline.reportingCreatedAt = portfolioSummary.reportingValuation.observedAt;
+    baseline.reportingBenchmarkPrice = benchmarkPrice;
+    scheduleSave();
+  }
+  return baseline;
 }
 
 function recordPerformanceSnapshot(portfolioSummary, marketSummary, source = "runtime") {
@@ -7133,26 +7147,31 @@ function recordPerformanceSnapshot(portfolioSummary, marketSummary, source = "ru
   if (!Number.isFinite(equity) || equity <= 0) return null;
   const baseline = ensurePerformanceBaseline(portfolioSummary, marketSummary, source);
   const benchmarkPrice = performanceBenchmarkPrice(marketSummary);
-  const attribution = performanceAttributionFromOpenPositions(portfolioSummary);
+  const valuation = portfolioSummary?.reportingValuation;
+  const reportingEquity = valuation?.equity ?? null;
   const snapshot = {
     time: nowIso(),
     source,
     mode: TRADING_MODE,
     portfolioSource: portfolioSummary?.sourceMode || null,
-    equity: roundNumber(equity, 4),
-    cash: Number.isFinite(Number(portfolioSummary?.availableCash)) ? roundNumber(Number(portfolioSummary.availableCash), 4) : null,
-    investedValue: Number.isFinite(Number(portfolioSummary?.grossPositionValue)) ? roundNumber(Number(portfolioSummary.grossPositionValue), 4) : null,
-    unrealizedProfit: attribution.totalUnrealizedProfit,
+    equity: roundNumber(equity, 4), // Internal risk history still uses the tracked value.
+    reportingEquity,
+    valuationObservedAt: valuation?.observedAt ?? null,
+    cash: valuation?.cash ?? null,
+    investedValue: valuation?.invested ?? null,
+    unrealizedProfit: valuation?.unrealizedProfit ?? null,
     benchmarkAsset: PERFORMANCE_BENCHMARK_ASSET,
     benchmarkPrice: Number.isFinite(benchmarkPrice) ? roundNumber(benchmarkPrice, 8) : null,
-    accountReturnPct: Number(baseline?.equity) > 0 ? roundNumber((equity / Number(baseline.equity) - 1) * 100, 6) : null,
-    benchmarkReturnPct: Number(baseline?.benchmarkPrice) > 0 && Number.isFinite(benchmarkPrice)
-      ? roundNumber((benchmarkPrice / Number(baseline.benchmarkPrice) - 1) * 100, 6)
+    accountReturnPct: Number.isFinite(reportingEquity) && baseline?.reportingEquity > 0
+      ? roundNumber((reportingEquity / baseline.reportingEquity - 1) * 100, 6)
+      : null,
+    benchmarkReturnPct: baseline?.reportingBenchmarkPrice > 0 && Number.isFinite(benchmarkPrice)
+      ? roundNumber((benchmarkPrice / baseline.reportingBenchmarkPrice - 1) * 100, 6)
       : null,
     uniquePositionsCount: Number(portfolioSummary?.uniquePositionsCount || 0),
     allocationStatus: portfolioSummary?.allocationPlan?.status || null
   };
-  snapshot.excessReturnPct = Number.isFinite(Number(snapshot.accountReturnPct)) && Number.isFinite(Number(snapshot.benchmarkReturnPct))
+  snapshot.excessReturnPct = Number.isFinite(snapshot.accountReturnPct) && Number.isFinite(snapshot.benchmarkReturnPct)
     ? roundNumber(Number(snapshot.accountReturnPct) - Number(snapshot.benchmarkReturnPct), 6)
     : null;
 
@@ -7171,13 +7190,13 @@ function recordPerformanceSnapshot(portfolioSummary, marketSummary, source = "ru
 function dailyPerformanceSnapshots(history = runtimeState.performanceHistory) {
   const byDay = new Map();
   for (const point of history || []) {
-    if (!point?.time || !Number.isFinite(Number(point.equity))) continue;
+    if (!point?.time || !Object.hasOwn(point, "reportingEquity")) continue;
     byDay.set(String(point.time).slice(0, 10), point);
   }
   return [...byDay.values()].sort((a, b) => new Date(a.time) - new Date(b.time));
 }
 
-function buildLivePerformanceReport(portfolioSummary, marketSummary, { source = "runtime", record = true } = {}) {
+function buildLivePerformanceReport(portfolioSummary, marketSummary, { source = "runtime", record = true, statements } = {}) {
   if (!LIVE_PERFORMANCE_ATTRIBUTION_ENABLED) {
     return { name: "LivePerformanceAttributionAgent", enabled: false, status: "DISABLED", blockBuy: false };
   }
@@ -7187,11 +7206,12 @@ function buildLivePerformanceReport(portfolioSummary, marketSummary, { source = 
   const portfolioReturns = [];
   const benchmarkReturns = [];
   const activeReturns = [];
+  const pairedPortfolioReturns = [];
   for (let index = 1; index < daily.length; index += 1) {
     const previous = daily[index - 1];
     const current = daily[index];
-    const portfolioReturn = Number(previous.equity) > 0
-      ? Number(current.equity) / Number(previous.equity) - 1
+    const portfolioReturn = previous.reportingEquity > 0 && Number.isFinite(current.reportingEquity)
+      ? current.reportingEquity / previous.reportingEquity - 1
       : null;
     const benchmarkReturn = Number(previous.benchmarkPrice) > 0 && Number(current.benchmarkPrice) > 0
       ? Number(current.benchmarkPrice) / Number(previous.benchmarkPrice) - 1
@@ -7199,12 +7219,14 @@ function buildLivePerformanceReport(portfolioSummary, marketSummary, { source = 
     if (Number.isFinite(portfolioReturn)) portfolioReturns.push(portfolioReturn);
     if (Number.isFinite(portfolioReturn) && Number.isFinite(benchmarkReturn)) {
       benchmarkReturns.push(benchmarkReturn);
+      pairedPortfolioReturns.push(portfolioReturn);
       activeReturns.push(portfolioReturn - benchmarkReturn);
     }
   }
 
-  const latest = runtimeState.performanceHistory[runtimeState.performanceHistory.length - 1] || null;
-  const equities = daily.map((point) => Number(point.equity)).filter(Number.isFinite);
+  const latestPoint = runtimeState.performanceHistory.at(-1);
+  const latest = latestPoint && Object.hasOwn(latestPoint, "reportingEquity") ? latestPoint : null;
+  const equities = daily.map((point) => point.reportingEquity).filter(Number.isFinite);
   const meanPortfolio = average(portfolioReturns);
   const portfolioVol = standardDeviation(portfolioReturns);
   const downsideVol = standardDeviation(portfolioReturns.filter((value) => value < 0));
@@ -7214,7 +7236,7 @@ function buildLivePerformanceReport(portfolioSummary, marketSummary, { source = 
     const sd = standardDeviation(benchmarkReturns);
     return Number.isFinite(sd) ? sd * sd : null;
   })();
-  const cov = covariance(portfolioReturns.slice(-benchmarkReturns.length), benchmarkReturns);
+  const cov = covariance(pairedPortfolioReturns, benchmarkReturns);
   const beta = Number.isFinite(cov) && Number.isFinite(benchmarkVariance) && benchmarkVariance > 0 ? cov / benchmarkVariance : null;
   const dailyRiskFree = PERFORMANCE_RISK_FREE_ANNUAL_PCT / 100 / 252;
   const sharpe = Number.isFinite(meanPortfolio) && Number.isFinite(portfolioVol) && portfolioVol > 0
@@ -7229,31 +7251,48 @@ function buildLivePerformanceReport(portfolioSummary, marketSummary, { source = 
   const alphaAnnualizedPct = Number.isFinite(beta) && portfolioReturns.length && benchmarkReturns.length
     ? roundNumber((Number(meanPortfolio || 0) - dailyRiskFree - beta * (Number(average(benchmarkReturns) || 0) - dailyRiskFree)) * 252 * 100, 4)
     : null;
+  const valuation = portfolioSummary?.reportingValuation ?? null;
   const attribution = performanceAttributionFromOpenPositions(portfolioSummary);
-  const enoughHistory = daily.length >= PERFORMANCE_MIN_DAILY_OBSERVATIONS;
+  const statementAccounting = {
+    agent: summarizeStatement(statements?.agent, "AGENT"),
+    personalCopy: summarizeStatement(statements?.personalCopy, "PERSONAL_COPY")
+  };
+  const enoughHistory = portfolioReturns.length >= Math.max(1, PERFORMANCE_MIN_DAILY_OBSERVATIONS - 1);
+  const accountReturnPct = Number.isFinite(valuation?.equity) && baseline?.reportingEquity > 0
+    ? roundNumber((valuation.equity / baseline.reportingEquity - 1) * 100, 6)
+    : null;
+  const benchmarkPrice = performanceBenchmarkPrice(marketSummary);
+  const benchmarkReturnPct = baseline?.reportingBenchmarkPrice > 0 && benchmarkPrice !== null
+    ? roundNumber((benchmarkPrice / baseline.reportingBenchmarkPrice - 1) * 100, 6)
+    : null;
   const report = {
     name: "LivePerformanceAttributionAgent",
     generatedAt: nowIso(),
     enabled: true,
     mode: TRADING_MODE,
-    status: enoughHistory ? "MEASURED" : "BUILDING_HISTORY",
+    status: valuation?.equity == null ? "VALUATION_UNAVAILABLE" : enoughHistory ? "MEASURED" : "BUILDING_HISTORY",
     blockBuy: false,
     benchmarkAsset: PERFORMANCE_BENCHMARK_ASSET,
-    baseline,
+    baseline: publicPerformanceBaseline(baseline),
     history: {
-      intradayPoints: runtimeState.performanceHistory.length,
-      dailyObservations: daily.length,
+      intradayPoints: runtimeState.performanceHistory.filter((point) => Number.isFinite(point.reportingEquity)).length,
+      dailyObservations: equities.length,
       minimumDailyObservations: PERFORMANCE_MIN_DAILY_OBSERVATIONS,
       enoughForStableStatistics: enoughHistory,
-      firstPoint: runtimeState.performanceHistory[0]?.time || null,
+      firstPoint: runtimeState.performanceHistory.find((point) => Number.isFinite(point.reportingEquity))?.time ?? null,
       lastPoint: latest?.time || null
     },
     performance: {
-      currentEquity: Number.isFinite(Number(portfolioSummary?.totalTrackedValue)) ? roundNumber(Number(portfolioSummary.totalTrackedValue), 4) : null,
-      accountReturnPct: latest?.accountReturnPct ?? null,
-      benchmarkReturnPct: latest?.benchmarkReturnPct ?? null,
-      excessReturnPct: latest?.excessReturnPct ?? null,
-      maxDrawdownPct: roundNumber(maxDrawdownPct(equities, equities.length || 1), 4),
+      currentEquity: valuation?.equity ?? null,
+      accountReturnPct,
+      netResult: valuation?.source === "ETORO_PORTFOLIO_PNL" ? statementAccounting.agent.netResult : null,
+      resultCurrency: valuation?.source === "ETORO_PORTFOLIO_PNL" ? statementAccounting.agent.currency : null,
+      timeWeightedReturnPct: valuation?.source === "ETORO_PORTFOLIO_PNL" ? statementAccounting.agent.timeWeightedReturnPct : null,
+      benchmarkReturnPct,
+      excessReturnPct: accountReturnPct !== null && benchmarkReturnPct !== null
+        ? roundNumber(accountReturnPct - benchmarkReturnPct, 6)
+        : null,
+      maxDrawdownPct: equities.length >= 2 ? roundNumber(maxDrawdownPct(equities, equities.length), 4) : null,
       annualizedVolatilityPct: Number.isFinite(portfolioVol) ? roundNumber(portfolioVol * Math.sqrt(252) * 100, 4) : null,
       sharpe: Number.isFinite(sharpe) ? roundNumber(sharpe, 4) : null,
       sortino: Number.isFinite(sortino) ? roundNumber(sortino, 4) : null,
@@ -7261,15 +7300,17 @@ function buildLivePerformanceReport(portfolioSummary, marketSummary, { source = 
       informationRatio: Number.isFinite(informationRatio) ? roundNumber(informationRatio, 4) : null,
       beta: Number.isFinite(beta) ? roundNumber(beta, 4) : null,
       correlationToBenchmark: (() => {
-        const value = correlation(portfolioReturns.slice(-benchmarkReturns.length), benchmarkReturns);
+        const value = correlation(pairedPortfolioReturns, benchmarkReturns);
         return Number.isFinite(value) ? roundNumber(value, 4) : null;
       })(),
       alphaAnnualizedPct,
       cashFlowAdjusted: false
     },
+    valuation,
+    statementAccounting,
     attribution,
     cautions: [
-      "La performance du compte est mesurée seulement depuis la base persistante v10.13; elle n'est pas reconstruite rétroactivement.",
+      "La variation brute part de la première valorisation complète. Les anciennes estimations ne sont pas retraitées.",
       "L'attribution par actif repose sur le P&L latent des positions ouvertes et ne remplace pas une comptabilité complète des flux, dépôts, retraits et ventes.",
       "Les dépôts et retraits modifient la valeur du compte et peuvent fausser le rendement brut tant qu'ils ne sont pas identifiés comme flux externes.",
       "Les statistiques avec peu d'observations sont indicatives et ne prouvent pas l'existence d'un alpha.",
@@ -17957,8 +17998,18 @@ function renderDashboard({ summary, metrics, market, trend, preferredNextAssets 
   const regime = agents.marketRegimeAgent || technical.marketRegimeAgent || { regime: "UNKNOWN", riskMultiplier: 0.65 };
   const portfolioIdentity = summary.livePortfolioIdentity || { ok: !LIVE_TRADING_ENABLED, status: LIVE_TRADING_ENABLED ? "UNCONFIRMED" : "NOT_REQUIRED", reasons: [] };
   const modeClass = TRADING_MODE === "LIVE" ? "danger" : (TRADING_MODE === "PAPER" ? "paper" : "safe");
-  const positionsRows = (summary.aggregatedPositions || []).map((p) => `
-    <tr><td>${htmlEscape(p.asset)}</td><td>${htmlEscape(p.category)}</td><td>${htmlEscape(p.estimatedValue ?? p.totalAmount ?? "?")}</td><td>${htmlEscape(summary.assetWeightsPct?.[p.asset] ?? "?")}%</td></tr>`).join("") || '<tr><td colspan="4">Aucune position</td></tr>';
+  const displayMetric = (value, unit = "") => value == null ? "indisponible" : `${htmlEscape(value)}${unit}`;
+  const displayedValuation = summary.reportingValuation;
+  const coverage = displayedValuation
+    ? `${displayedValuation.valuedPositionsCount}/${displayedValuation.positionsCount}`
+    : "indisponible";
+  const performance = livePerformance.performance || {};
+  const positionsRows = (displayedValuation?.byAsset || []).map((p) => `
+    <tr><td>${htmlEscape(p.asset)}</td><td>${htmlEscape(p.category)}</td>
+    <td>${displayMetric(p.marketValue ?? p.partialMarketValue)}${p.partialMarketValue === null ? "" : " (partiel)"}</td>
+    <td>${displayMetric(p.invested)}</td>
+    <td>${displayMetric(p.marketValue !== null && displayedValuation.equity > 0
+      ? roundNumber(p.marketValue / displayedValuation.equity * 100, 3) : null, "%")}</td></tr>`).join("") || '<tr><td colspan="5">Aucune valorisation disponible</td></tr>';
   const candidatesRows = (preferredNextAssets || []).slice(0, 10).map((p) => `
     <tr><td>${p.priority}</td><td>${htmlEscape(p.asset)}</td><td>${htmlEscape(p.priceStatus)}</td><td>${p.eligibleForTrade ? "✅" : "—"}</td><td>${htmlEscape(p.diversificationReason)}</td></tr>`).join("");
   const comparisonRows = Object.values(integrity.comparisons || {}).map((c) => `
@@ -17983,12 +18034,13 @@ function renderDashboard({ summary, metrics, market, trend, preferredNextAssets 
   const councilRows = (council.ranking || []).slice(0, 14).map((item) => `
     <tr><td>${htmlEscape(item.asset)}</td><td>${htmlEscape(item.status)}</td><td>${htmlEscape(item.recommendation)}</td><td>${htmlEscape(item.support?.buyPct ?? "—")}%</td><td>${htmlEscape(item.support?.sellPct ?? "—")}%</td><td>${htmlEscape(item.support?.vetoPct ?? "—")}%</td><td>${htmlEscape(item.disagreementPct ?? "—")}%</td><td>${htmlEscape(item.participationCount ?? 0)}</td><td>${htmlEscape((item.hardVetoes || []).map((v) => v.agent).join(", ") || "—")}</td></tr>`).join("") || '<tr><td colspan="9">Conseil multi-agents non disponible</td></tr>';
   const lastDecision = runtimeState.lastDecision?.decision || null;
-  const performanceRows = (livePerformance.attribution?.topContributors || []).map((item) => `<tr><td>${htmlEscape(item.asset)}</td><td>${htmlEscape(item.category)}</td><td>${htmlEscape(item.invested)}</td><td>${htmlEscape(item.unrealizedProfit)}</td><td>${htmlEscape(item.returnPctOnInvested ?? "—")}%</td></tr>`).join("") || `<tr><td colspan="5">Aucune attribution disponible</td></tr>`;
+  const attributionRows = [...(livePerformance.attribution?.topContributors || []), ...(livePerformance.attribution?.unranked || [])];
+  const performanceRows = attributionRows.map((item) => `<tr><td>${htmlEscape(item.asset)}</td><td>${htmlEscape(item.category)}</td><td>${displayMetric(item.invested)}</td><td>${displayMetric(item.unrealizedProfit)}</td><td>${displayMetric(item.returnPctOnInvested, "%")}</td></tr>`).join("") || '<tr><td colspan="5">Aucune attribution disponible</td></tr>';
   return `<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>LEO-AI ${VERSION}</title><style>
     body{font-family:system-ui;background:#0b1020;color:#edf2ff;margin:0;padding:16px}.wrap{max-width:1200px;margin:auto}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}.card{background:#151d34;border:1px solid #293554;border-radius:14px;padding:14px}.hero{display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap}.badge{padding:8px 12px;border-radius:999px;font-weight:800}.safe{background:#173c2c}.paper{background:#4a3b13}.danger{background:#5a1f2b}table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;border-bottom:1px solid #2d3857;padding:8px;vertical-align:top}a{color:#8fc5ff}.ok{color:#72e0a8}.bad{color:#ff8797}.muted{color:#a7b1ca}pre{white-space:pre-wrap;word-break:break-word}</style></head><body><div class="wrap">
     <div class="hero"><div><h1>LEO-AI SENTINEL v10.22</h1><div class="muted">Portefeuille-agent eToro + intégrité des prix + fiabilité des automatismes</div></div><div class="badge ${modeClass}">MODE ${TRADING_MODE}</div></div>
     <div class="grid" style="margin-top:14px">
-      <div class="card"><b>${runtimeState.livePortfolioIdentity?.contextKind === "AGENT_PORTFOLIO" ? "Portefeuille-agent (capital virtuel)" : "Portefeuille"}</b><h2>${summary.uniquePositionsCount} actifs</h2><div>Valeur suivie: ${htmlEscape(summary.totalTrackedValue)} USD</div><div>Cash disponible: ${htmlEscape(summary.availableCash)} USD</div>${runtimeState.livePortfolioIdentity?.contextKind === "AGENT_PORTFOLIO" ? '<div class="muted">Ces montants servent au dimensionnement proportionnel; ils ne sont pas le solde personnel réellement investi.</div>' : ''}</div>
+      <div class="card"><b>${runtimeState.livePortfolioIdentity?.contextKind === "AGENT_PORTFOLIO" ? "Portefeuille-agent (capital virtuel)" : "Portefeuille"}</b><h2>${summary.uniquePositionsCount} actifs</h2><div>Valorisation: ${displayMetric(displayedValuation?.equity, " USD")}</div><div>Positions valorisées: ${coverage}</div><div>Solde espèces: ${displayMetric(displayedValuation?.cash, " USD")}</div>${runtimeState.livePortfolioIdentity?.contextKind === "AGENT_PORTFOLIO" ? '<div class="muted">Ces montants servent au dimensionnement proportionnel; ils ne sont pas le solde personnel réellement investi.</div>' : ''}</div>
       <div class="card"><b>Identité portefeuille LIVE</b><h2 class="${portfolioIdentity.ok ? "ok" : "bad"}">${htmlEscape(portfolioIdentity.status)}</h2><div>${htmlEscape((portfolioIdentity.reasons || []).join(", ") || "Portefeuille REAL confirmé")}</div><div class="muted">Contexte ${htmlEscape(portfolioIdentity.current?.contextKind || runtimeState.livePortfolioIdentity?.contextKind || "—")} · ID ${htmlEscape(portfolioIdentity.current?.portfolioId || runtimeState.livePortfolioIdentity?.portfolioId || "non résolu")}</div><div class="muted">Référence ${htmlEscape(portfolioIdentity.expected?.totalValueUsd ?? runtimeState.livePortfolioIdentity?.agentPortfolio?.virtualBalanceUsd ?? "—")} USD · ${htmlEscape(portfolioIdentity.expected?.valueMeaning || "—")}</div></div>
       <div class="card"><b>Marché eToro</b><h2>${market?.tradableCount || 0} négociables</h2><div>${market?.freshCount || 0} frais · ${market?.closedCount || 0} fermés · ${market?.staleCount || 0} périmés</div></div>
       <div class="card"><b>RiskBudgetAgent</b><h2 class="${risk.newBuyBlocked ? "bad" : "ok"}">${risk.newBuyBlocked ? "ACHATS BLOQUÉS" : "BUDGET OK"}</h2><div>Jour: ${htmlEscape(risk.dailyChangePct ?? "—")}% · Drawdown: ${htmlEscape(risk.drawdownPct ?? "—")}%</div></div>
@@ -18005,13 +18057,13 @@ function renderDashboard({ summary, metrics, market, trend, preferredNextAssets 
       <div class="card"><b>Dernière décision</b><h2>${htmlEscape(lastDecision?.decision || "Aucune")}</h2><div>${htmlEscape(lastDecision?.asset || "")}</div><div class="muted">${htmlEscape(runtimeState.lastDecision?.risk_reason || "")}</div></div>
       <div class="card"><b>ExecutionVerifier</b><h2 class="${executionVerifierStatus().activeIntentsCount ? "bad" : "ok"}">${executionVerifierStatus().activeIntentsCount ? executionVerifierStatus().activeIntentsCount + " À RÉCONCILIER" : "AUCUN INTENT ACTIF"}</h2><div>${htmlEscape(runtimeState.lastExecutionVerification?.status || "Aucune exécution vérifiée")}</div></div>
       <div class="card"><b>PortfolioAllocationEngine</b><h2 class="${summary.allocationPlan?.status === "CASH_MINIMUM_BREACHED" || summary.allocationPlan?.status === "OVER_MAX" ? "bad" : "ok"}">${htmlEscape(summary.allocationPlan?.status || "UNKNOWN")}</h2><div>Profil ${htmlEscape(summary.allocationPlan?.profile || PORTFOLIO_ALLOCATION_PROFILE)} · cash ${htmlEscape(summary.allocationPlan?.cash?.currentPct ?? "—")}% / cible ${htmlEscape(summary.allocationPlan?.cash?.targetPct ?? "—")}%</div><div class="muted">${htmlEscape(summary.allocationPlan?.feasibility?.estimatedOrdersAtCurrentCap ?? "—")} ordres estimés au plafond actuel · ${htmlEscape(summary.allocationPlan?.feasibility?.estimatedMinimumDaysAtDailyLimit ?? "—")} jours minimum</div></div>
-      <div class="card"><b>LivePerformanceAttributionAgent</b><h2>${htmlEscape(livePerformance.performance?.accountReturnPct ?? "—")}%</h2><div>Benchmark ${htmlEscape(livePerformance.benchmarkAsset || PERFORMANCE_BENCHMARK_ASSET)} ${htmlEscape(livePerformance.performance?.benchmarkReturnPct ?? "—")}% · excès ${htmlEscape(livePerformance.performance?.excessReturnPct ?? "—")}%</div><div class="muted">${htmlEscape(livePerformance.status || "NOT_MEASURED")} · Sharpe ${htmlEscape(livePerformance.performance?.sharpe ?? "—")}</div></div>
+      <div class="card"><b>Performance depuis le relevé rapproché</b><h2>${displayMetric(performance.netResult, ` ${performance.resultCurrency || ""}`)}</h2><div>Rendement pondéré dans le temps ${displayMetric(performance.timeWeightedReturnPct, "%")}</div><div class="muted">Variation brute depuis la première valorisation complète ${displayMetric(performance.accountReturnPct, "%")}</div></div>
       <div class="card"><b>RiskSellIntelligenceAgent</b><h2 class="${riskSell.status === "HARD_CIRCUIT" ? "bad" : "ok"}">${htmlEscape(riskSell.status || "NOT_MEASURED")}</h2><div>Drawdown ${htmlEscape(riskSell.globalRisk?.accountDrawdownPct ?? "—")}% · jour ${htmlEscape(riskSell.globalRisk?.dailyChangePct ?? "—")}%</div><div>${riskSell.sellCandidates?.length || 0} revue(s) SELL · ${riskSell.emergencyReviews?.length || 0} urgente(s)</div></div>
     </div>
-    <div class="card" style="margin-top:14px"><h3>Performance réelle et attribution indicative</h3><div>Compte ${htmlEscape(livePerformance.performance?.accountReturnPct ?? "—")}% · benchmark ${htmlEscape(livePerformance.performance?.benchmarkReturnPct ?? "—")}% · excès ${htmlEscape(livePerformance.performance?.excessReturnPct ?? "—")}% · drawdown ${htmlEscape(livePerformance.performance?.maxDrawdownPct ?? "—")}% · tracking error ${htmlEscape(livePerformance.performance?.trackingErrorPct ?? "—")}%</div><table><thead><tr><th>Actif</th><th>Catégorie</th><th>Investi</th><th>P&L latent</th><th>Rendement latent</th></tr></thead><tbody>${performanceRows}</tbody></table><div class="muted">Attribution indicative fondée sur les positions ouvertes; elle ne remplace pas une comptabilité exhaustive des flux.</div></div>
+    <div class="card" style="margin-top:14px"><h3>Valorisation et attribution des positions ouvertes</h3><div>Valeur de marché connue ${displayMetric(displayedValuation?.marketValue ?? displayedValuation?.partialMarketValue, " USD")}${displayedValuation?.partialMarketValue != null ? " (partielle)" : ""} · coût des positions non valorisées ${displayMetric(displayedValuation?.unvaluedAcquisitionCost, " USD")} · P&L latent total ${displayMetric(displayedValuation?.unrealizedProfit, " USD")}</div><div>Benchmark ${htmlEscape(livePerformance.benchmarkAsset || PERFORMANCE_BENCHMARK_ASSET)} ${displayMetric(performance.benchmarkReturnPct, "%")} · écart brut ${displayMetric(performance.excessReturnPct, "%")}</div><table><thead><tr><th>Actif</th><th>Catégorie</th><th>Coût d’acquisition</th><th>P&L latent</th><th>Rendement latent</th></tr></thead><tbody>${performanceRows}</tbody></table></div>
     <div class="card" style="margin-top:14px"><h3>Macro, crédit et fondamentaux</h3><div>Régime ${htmlEscape(macroCredit.regime || "UNKNOWN")} · confiance ${htmlEscape(macroCredit.confidence ?? "—")}% · risque ${htmlEscape(macroCredit.globalRiskMultiplier ?? "—")}</div><table><thead><tr><th>Actif</th><th>Catégorie</th><th>Score</th><th>État</th><th>Multiplicateur BUY</th><th>Blocage</th></tr></thead><tbody>${(macroCredit.ranking || []).slice(0, 15).map((item) => `<tr><td>${htmlEscape(item.asset)}</td><td>${htmlEscape(item.category)}</td><td>${htmlEscape(item.score)}</td><td>${htmlEscape(item.status)}</td><td>${htmlEscape(item.buyMultiplier)}</td><td>${item.hardBlockNewBuy ? "⛔" : "—"}</td></tr>`).join("") || '<tr><td colspan="6">Régime macro non disponible</td></tr>'}</tbody></table><div class="muted">Les signaux utilisent des proxys de marché. Cette couche ne peut jamais déclencher seule une vente.</div></div>
     <div class="card" style="margin-top:14px"><h3>Risk & Sell Intelligence</h3><div>État ${htmlEscape(riskSell.status || "NOT_MEASURED")} · multiplicateur nouveaux achats ${htmlEscape(riskSell.globalRisk?.buySizeMultiplier ?? "—")} · raisons ${htmlEscape((riskSell.globalRisk?.reasons || []).join(", ") || "aucune")}</div><table><thead><tr><th>Actif</th><th>Recommandation</th><th>Confiance</th><th>P&L</th><th>Recul sommet</th><th>Preuves indépendantes</th></tr></thead><tbody>${(riskSell.ranking || []).map((item) => `<tr><td>${htmlEscape(item.asset)}</td><td>${htmlEscape(item.recommendation)}</td><td>${htmlEscape(item.confidence)}%</td><td>${htmlEscape(item.pnlPct ?? "—")}%</td><td>${htmlEscape(item.trailingDrawdownPct ?? "—")}%</td><td>${htmlEscape((item.independentBearishFamilies || []).join(", ") || "—")}</td></tr>`).join("") || '<tr><td colspan="6">Aucune revue disponible</td></tr>'}</tbody></table><div class="muted">Une surpondération ou une moins-value isolée ne suffit jamais à vendre. Toute vente reste soumise au conseil, au RiskController et à l’ExecutionVerifier.</div></div>
-    <div class="card" style="margin-top:14px"><h3>Pondérations</h3><table><thead><tr><th>Actif</th><th>Catégorie</th><th>Valeur</th><th>Poids compte</th></tr></thead><tbody>${positionsRows}</tbody></table></div>
+    <div class="card" style="margin-top:14px"><h3>Valeur et coût par actif</h3><table><thead><tr><th>Actif</th><th>Catégorie</th><th>Valeur de marché</th><th>Coût d’acquisition</th><th>Poids dans la valorisation</th></tr></thead><tbody>${positionsRows}</tbody></table></div>
     <div class="card" style="margin-top:14px"><h3>MarketDataFusionAgent</h3><table><thead><tr><th>Actif</th><th>eToro</th><th>Twelve Data</th><th>Alpha Vantage</th><th>Consensus</th><th>Écart max</th><th>État</th></tr></thead><tbody>${comparisonRows}</tbody></table></div>
     <div class="card" style="margin-top:14px"><h3>ProviderHealthAgent</h3><table><thead><tr><th>Fournisseur</th><th>Réussite</th><th>Latence</th><th>Échecs consécutifs</th><th>État</th></tr></thead><tbody>${providerRows}</tbody></table></div>
     <div class="card" style="margin-top:14px"><h3>TechnicalAnalysisAgent — classement multi-horizons</h3><table><thead><tr><th>Actif</th><th>Score</th><th>Signal</th><th>RSI daily</th><th>ATR daily</th><th>Achetable</th></tr></thead><tbody>${technicalRows}</tbody></table></div>
@@ -19022,8 +19074,8 @@ app.get("/performance-history", requireSecret, (req, res) => {
     version: VERSION,
     time: nowIso(),
     benchmarkAsset: PERFORMANCE_BENCHMARK_ASSET,
-    baseline: runtimeState.performanceBaseline,
-    points: runtimeState.performanceHistory.slice(-limit),
+    baseline: publicPerformanceBaseline(runtimeState.performanceBaseline),
+    points: runtimeState.performanceHistory.filter((point) => Object.hasOwn(point, "reportingEquity")).slice(-limit).map(publicPerformanceSnapshot),
     lastReport: runtimeState.lastPerformanceReport
   });
 });
