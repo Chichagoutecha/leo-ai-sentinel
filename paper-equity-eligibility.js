@@ -143,7 +143,15 @@ function assessPaperEquity({
   step('broker_amount_recheck', finalCheck === 'ALLOWED_CONFIGURATION' ? null :
     finalCheck || 'BROKER_AMOUNT_RECHECK_UNAVAILABLE', { operation });
   const evaluated = result();
-  if (evaluated.status === 'PAPER_ELIGIBLE') evaluated.simulatedAmountUsd = preciseMinimum;
+  if (evaluated.status === 'PAPER_ELIGIBLE') {
+    evaluated.simulatedAmountUsd = preciseMinimum;
+    evaluated.shadowOrder = {
+      instrumentId, exchangeId, symbol, currency, unit, unitSource: quote.unitSource, quoteTime: quote.observedAt,
+      units, askUsd: priceUsd, bidUsd: quote.bid * fx / (unit === 'GBX' ? 100 : 1),
+      feeUsd: costs.totalUsd, minimumUsd, maxUnits: configuration.maxUnitsPerOrder,
+      sector: security.sector, zone: security.zone, taxonomySource: security.taxonomySource
+    };
+  }
   return evaluated;
 }
 

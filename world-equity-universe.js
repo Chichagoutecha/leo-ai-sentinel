@@ -3,11 +3,11 @@
 const { assessPaperEquity } = require('./paper-equity-eligibility');
 const MARKET = 'https://public-api.etoro.com/api/v1/market-data';
 const FIELDS = ['instrumentId', 'internalSymbolFull', 'instrumentTypeID', 'exchangeID',
-  'isActiveInPlatform', 'isDelisted', 'isHiddenFromClient', 'isInternalInstrument'].join(',');
+  'sectorNameId', 'isActiveInPlatform', 'isDelisted', 'isHiddenFromClient', 'isInternalInstrument'].join(',');
 const DISCOVER_LIMIT = 500;
 const ANALYSIS_LIMIT = 30;
 const PAGE_SIZE = 25;
-const CATALOG_REQUEST_LIMIT = 24;
+const CATALOG_REQUEST_LIMIT = 23;
 const MARKET_REQUEST_LIMIT = 58;
 const CATALOG_TTL_MS = 6 * 3600000;
 const CYCLE_TIMEOUT_MS = 50000;
@@ -27,7 +27,7 @@ function listingOf(row, exchange, stockType, at) {
       row.isActiveInPlatform !== true || row.isDelisted !== false ||
       row.isHiddenFromClient !== false || row.isInternalInstrument !== false) return null;
   return { instrumentId: row.instrumentId, symbol: row.internalSymbolFull, exchangeId: exchange.id,
-    venue: exchange.name, category: 'STOCK', source: MARKET + '/search', observedAt: at };
+    venue: exchange.name, category: 'STOCK', sector: id(row.sectorNameId) ? String(row.sectorNameId) : null, source: MARKET + '/search', observedAt: at };
 }
 
 // Match the exact symbol on the exact venue in the reference feed. A provider's
@@ -68,8 +68,16 @@ function referenceSecurity(row, listing, data) {
     source: 'TWELVE_DATA_STOCKS', mic: listing.mic, symbol: listing.symbol };
 }
 
+function rateQuote(data, instrumentId) {
+  const rates = Array.isArray(data?.rates) ? data.rates.filter(row =>
+    (row?.instrumentID ?? row?.instrumentId) === instrumentId) : [];
+  const found = rates.length === 1 ? rates[0] : null;
+  return found ? { instrumentId, bid: found.bid, ask: found.ask, observedAt: found.date,
+    source: MARKET + '/instruments/rates', reportedConversionRateAsk: found.conversionRateAsk } : undefined;
+}
+
 function createWorldEquityUniverse({ request, analyze, eligibilityRegistry, marketCredentialsAvailable,
-  fetchSecurity,
+  fetchSecurity, fetchFx,
   clock = Date.now, dataOrigin = 'AUTHENTICATED_ETORO' }) {
   let catalog = null;
   let pageCursor = 0;
@@ -127,14 +135,14 @@ function createWorldEquityUniverse({ request, analyze, eligibilityRegistry, mark
   }
 
   async function run({ mode, watchlist = {}, allowedAssets = [], excludedAssets = [],
-    positions = [], paperEvidence = {}, maxQuoteAgeMs = 30 * 60000 }) {
+    positions = [], managedPositions = [], paperEvidence = {}, maxQuoteAgeMs = 30 * 60000 }) {
     const now = clock();
     const deadline = now + CYCLE_TIMEOUT_MS;
     const paperMode = ['PAPER', 'SHADOW'].includes(mode);
     const discoveryDeadline = now + 20000;
     const analysisDeadline = deadline - (paperMode ? 10000 : 0);
     const report = { observedAt: new Date(now).toISOString(), dataOrigin, executionAttempted: false,
-      limits: { discovered: DISCOVER_LIMIT, analyzed: ANALYSIS_LIMIT }, venues: [], newListings: [], papers: [], proposals: [], analyses: [],
+      limits: { discovered: DISCOVER_LIMIT, analyzed: ANALYSIS_LIMIT }, venues: [], newListings: [], papers: [], proposals: [], analyses: [], managedQuotes: [],
       held: [], totals: { discovered: 0, analyzed: 0, deferred: 0, blocked: 0 }, etfs: { policy: 'SEPARATE_FROM_ORDINARY_EQUITIES', held: [] } };
     const heldIds = new Set(positions.map(row => row.instrumentId).filter(id));
     const trackedIds = new Set(Object.values(watchlist));
@@ -145,7 +153,27 @@ function createWorldEquityUniverse({ request, analyze, eligibilityRegistry, mark
         venue: tracked?.venue ?? null, legacyMonitored: trackedIds.has(instrumentId) };
       (position.category === 'ETF' ? report.etfs.held : report.held).push(row);
     }
-    const source = marketCredentialsAvailable() ? await getCatalog(discoveryDeadline) : { reason: 'CREDENTIALS_ABSENT' };
+    const credentials = marketCredentialsAvailable();
+    const managedIds = [...new Set(managedPositions.map(row => row.instrumentId).filter(id))];
+    const fxByCurrency = new Map();
+    for (let offset = 0; paperMode && credentials && offset < managedIds.length; offset += 100) {
+      const instrumentIds = managedIds.slice(offset, offset + 100);
+      const rates = await get('/instruments/rates', { instrumentIds }, discoveryDeadline);
+      for (const instrumentId of instrumentIds) {
+        const quote = rateQuote(rates.data, instrumentId);
+        if (!quote) {
+          report.managedQuotes.push({ instrumentId, reason: rates.reason || 'MANAGED_QUOTE_UNAVAILABLE' });
+          continue;
+        }
+        const currency = managedPositions.find(row => row.instrumentId === instrumentId)?.currency;
+        if (fetchFx && /^[A-Z]{3}$/.test(currency || '') && currency !== 'USD' &&
+            !fxByCurrency.has(currency) && clock() + 4000 < discoveryDeadline) {
+          fxByCurrency.set(currency, fetchFx(currency).catch(() => undefined));
+        }
+        report.managedQuotes.push({ ...quote, ...await fxByCurrency.get(currency) });
+      }
+    }
+    const source = credentials ? await getCatalog(discoveryDeadline) : { reason: 'CREDENTIALS_ABSENT' };
     if (source.reason) return { ...report, status: source.reason, httpStatus: source.httpStatus ?? null };
     const { venues, stockType } = source;
     const stats = new Map(venues.map(exchange => [exchange.id, {
@@ -307,16 +335,13 @@ function createWorldEquityUniverse({ request, analyze, eligibilityRegistry, mark
       ]) : [];
       const eligibility = refresh ? { ...eligibilityRegistry.inspect(candidate), httpStatus: refresh.httpStatus }
         : exactIdentity ? eligibilityRegistry.inspect(candidate) : undefined;
-      const rates = Array.isArray(rate?.data?.rates) ? rate.data.rates.filter(row =>
-        (row.instrumentID ?? row.instrumentId) === candidate.instrumentId) : [];
-      const found = rates.length === 1 ? rates[0] : null;
-      const quote = found ? { instrumentId: candidate.instrumentId, bid: found.bid, ask: found.ask,
-        observedAt: found.date, source: MARKET + '/instruments/rates',
-        reportedConversionRateAsk: found.conversionRateAsk } : undefined;
+      const quote = rateQuote(rate?.data, candidate.instrumentId);
       const evidence = typeof paperEvidence === 'function' ? paperEvidence(candidate) : paperEvidence;
+      const verifiedSecurity = security && evidence?.security?.instrumentId === candidate.instrumentId
+        ? { ...evidence.security, ...security } : security || evidence?.security;
       const assessment = assessPaperEquity({
         ...evidence, mode, listing: candidate, exact: exact || { reason },
-        security: security || evidence?.security,
+        security: verifiedSecurity,
         watchlist, allowedAssets, excludedAssets,
         quote: quote ? { ...evidence?.quote, ...quote } : undefined,
         eligibility: eligibility ? { ...eligibility, context: evidence?.eligibility?.context } : undefined,

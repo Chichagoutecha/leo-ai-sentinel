@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createEligibilityClient, createEligibilityRegistry } = require('./etoro-instrument-eligibility');
 const { assessPaperEquity } = require('./paper-equity-eligibility');
+const { runWorldEquityShadow } = require('./paper-world-equity-execution');
 const { createWorldEquityUniverse } = require('./world-equity-universe');
 
 const now = Date.parse('2026-12-10T12:00:00Z');
@@ -199,24 +200,27 @@ test('without credentials the report preserves held IDs and performs zero provid
   assert.equal(report.executionAttempted, false);
 });
 
-test('one cycle discovers, analyzes and proposes an ordinary PAPER equity outside both lists', async () => {
+test('catalog to SHADOW ledger: discovers, buys, marks, exits and deduplicates an out-of-list ordinary equity', async () => {
   const evidence = await paperFixture();
   const requests = [];
+  let time = now;
+  let listed = true;
+  let bid = 798, ask = 800;
   const stock = { instrumentId: 123, internalSymbolFull: listing.symbol, exchangeID: 1,
     instrumentTypeID: 5, isActiveInPlatform: true, isDelisted: false,
     isHiddenFromClient: false, isInternalInstrument: false };
   const path = '/api/v1/market-data';
   const universe = createWorldEquityUniverse({
-    dataOrigin: 'SYNTHETIC', marketCredentialsAvailable: () => true, clock: () => now,
-    eligibilityRegistry: fixtureRegistry(() => now, requests),
+    dataOrigin: 'SYNTHETIC', marketCredentialsAvailable: () => true, clock: () => time,
+    eligibilityRegistry: fixtureRegistry(() => time, requests),
     async request(endpoint) {
       const url = new URL(endpoint);
       requests.push(['GET', url.pathname]);
       const responses = {
         [path + '/exchanges']: { exchangeInfo: [{ exchangeID: 1, exchangeDescription: 'London' }] },
         [path + '/instrument-types']: { instrumentTypes: [{ instrumentTypeID: 5, instrumentTypeDescription: 'Stocks' }] },
-        [path + '/search']: { page: 1, pageSize: Number(url.searchParams.get('pageSize')), totalItems: 1, items: [stock] },
-        [path + '/instruments/rates']: { rates: [{ instrumentID: 123, bid: 798, ask: 800, date: at }] },
+        [path + '/search']: { page: 1, pageSize: Number(url.searchParams.get('pageSize')), totalItems: Number(listed), items: listed ? [stock] : [] },
+        [path + '/instruments/rates']: { rates: [{ instrumentID: 123, bid, ask, date: new Date(time).toISOString() }] },
         [path + '/instruments/123/history/candles/desc/OneDay/60']: { candles: 60 }
       };
       assert.ok(Object.hasOwn(responses, url.pathname), url.pathname);
@@ -226,16 +230,22 @@ test('one cycle discovers, analyzes and proposes an ordinary PAPER equity outsid
       assert.deepEqual(await get('/../../trading/execution/market-open-orders/by-amount', {}),
         { reason: 'READ_ONLY_PATH_REQUIRED' });
       const response = await get(`/instruments/${row.instrumentId}/history/candles/desc/OneDay/60`, {});
-      return { technical: { observations: response.data.candles } };
+      return { latestCandleAt: at, verifiedVolumeDays: 20,
+        technical: { complete: true, observations: response.data.candles, averageVolume20: 500000,
+          latestClose: 800, sma20: 780, slope20PctPerCandle: 0.1 } };
+    },
+    async fetchFx(currency) {
+      assert.equal(currency, 'GBP');
+      return { fxToUsd: 1.25, fxAt: new Date(time).toISOString(), fxCurrency: currency, fxSource: 'SYNTHETIC_FX' };
     },
     async fetchSecurity(reference) {
       assert.deepEqual(reference, { mic: 'XLON', symbol: 'PAPERTEST' });
       return { status: 'ok', data: [{ symbol: 'PAPERTEST', mic_code: 'XLON', type: 'Common Stock' }] };
     }
   });
-  const { security, ...paperEvidence } = evidence;
-  const report = await universe.cycle({ mode: 'PAPER', watchlist: { OTHER: 20 },
-    allowedAssets: ['OTHER'], paperEvidence });
+  evidence.security = { ...evidence.security, sector: 'FINANCIALS', zone: 'EUROPE', taxonomySource: 'SYNTHETIC' };
+  const options = { mode: 'SHADOW', watchlist: { OTHER: 20 }, allowedAssets: ['OTHER'], paperEvidence: evidence };
+  const report = await universe.cycle(options);
   assert.deepEqual(report.totals, { discovered: 1, analyzed: 1, deferred: 0, blocked: 0 });
   assert.equal(report.analyses[0].instrumentId, 123);
   assert.equal(report.papers[0].steps.find(step => step.step === 'security_type').evidence.security.source, 'TWELVE_DATA_STOCKS');
@@ -250,6 +260,70 @@ test('one cycle discovers, analyzes and proposes an ordinary PAPER equity outsid
     'GET ' + path + '/search', 'GET ' + path + '/instruments/rates',
     'POST /api/v2/trading/info/eligibility'
   ]);
+
+  const policy = { maxQuoteAgeMs: 1800000, maxPositions: 5, maxOrderUsd: 10, reservePct: 20,
+    caps: { instrument: 50, sector: 60, zone: 70, currency: 80 },
+    minAverageTurnoverUsd: 1000000, stopLossPct: 8, takeProfitPct: 15, exitFeePct: 1 };
+  const start = { currency: 'USD', cash: 25, positions: {} };
+  const run = (paper, cycleReport = report, config = policy) =>
+    runWorldEquityShadow({ mode: 'SHADOW', paper, report: cycleReport, policy: config, now: time });
+  for (const [dimension, cap] of Object.entries(policy.caps)) {
+    const blocked = run(start, report, { ...policy, caps: { ...policy.caps, [dimension]: cap / 4 } });
+    assert.equal(blocked.fills.length, 0);
+    assert.equal(blocked.decisions[0].details.binding, dimension.toUpperCase() + '_EXPOSURE_LIMIT');
+  }
+  const poorLiquidity = structuredClone(report);
+  poorLiquidity.analyses[0].technical.averageVolume20 = 1;
+  assert.equal(run(start, poorLiquidity).decisions[0].ruleCode, 'LIQUIDITY_UNVERIFIED_OR_BELOW_MINIMUM');
+  assert.equal(run(start, report, { ...policy, reservePct: 60 }).decisions[0].details.binding, 'CASH_AFTER_RESERVE_AND_COSTS');
+  assert.equal(runWorldEquityShadow({ mode: 'LIVE', paper: start, report, policy, now: time }).fills.length, 0);
+
+  const opened = run(start);
+  assert.equal(opened.fills[0].type, 'BUY');
+  assert.equal(opened.fills[0].units, 1);
+  assert.equal(opened.paper.cash, 14.5);
+  assert.equal(opened.paper.feesPaid, 0.5);
+  assert.equal(opened.paper.positions[listing.symbol].costBasis, 10.5);
+  assert.equal(run(opened.paper).decisions.find(row => row.proposed.decision === 'BUY').ruleCode, 'SHADOW_SIGNAL_ALREADY_FILLED');
+
+  listed = false;
+  const managed = opened.paper.positions[listing.symbol].worldEquity;
+  const managedOptions = { ...options, excludedAssets: [listing.symbol], managedPositions: [managed],
+    positions: [{ instrumentId: 123, asset: listing.symbol }] };
+  time += 60000;
+  bid = 880;
+  ask = 882;
+  const markReport = await universe.cycle(managedOptions);
+  assert.equal(markReport.totals.discovered, 0);
+  assert.equal(markReport.managedQuotes[0].instrumentId, 123);
+  const marked = run(JSON.parse(JSON.stringify(opened.paper)), markReport);
+  assert.equal(marked.fills.length, 0);
+  assert.equal(marked.paper.positions[listing.symbol].currentValue, 11);
+  assert.equal(marked.paper.positions[listing.symbol].unrealizedPnl, 0.5);
+  assert.equal(marked.decisions[0].ruleCode, 'EXIT_THRESHOLD_NOT_REACHED');
+
+  time += 60000;
+  bid = 960;
+  ask = 962;
+  const exitReport = await universe.cycle(managedOptions);
+  const closed = run(marked.paper, exitReport);
+  assert.equal(closed.fills[0].type, 'SELL');
+  assert.equal(closed.decisions[0].ruleCode, 'SHADOW_TAKE_PROFIT');
+  assert.deepEqual(closed.paper.positions, {});
+  assert.equal(closed.paper.orders.length, 2);
+  assert.equal(closed.paper.closedTrades.length, 1);
+  assert.equal(closed.paper.closedTrades[0].totalFees, 0.12);
+  assert.ok(Math.abs(closed.paper.realizedPnl - 1.38) < 1e-8);
+  assert.ok(Math.abs(closed.paper.cash - 26.38) < 1e-8);
+  assert.equal(closed.paper.feesPaid, 0.62);
+
+  const restartedLedger = JSON.parse(JSON.stringify(closed.paper));
+  const replay = run(restartedLedger);
+  assert.equal(replay.decisions[0].ruleCode, 'SHADOW_SIGNAL_ALREADY_FILLED');
+  assert.equal(replay.paper.cash, closed.paper.cash);
+  assert.equal(run(replay.paper, exitReport).paper.orders.length, 2);
+  assert.ok(requests.every(([method, pathname]) => method === 'GET' ?
+    pathname.startsWith(path) : pathname === '/api/v2/trading/info/eligibility'));
 });
 
 test('the normal authenticated PAPER scan reports world equities and never calls order endpoints', async () => {
@@ -315,6 +389,8 @@ test('the normal authenticated PAPER scan reports world equities and never calls
     assert.equal(report?.status, 'CYCLE_COMPLETE');
     assert.deepEqual(report.totals, { discovered: 1, analyzed: 1, deferred: 0, blocked: 0 });
     assert.equal(report.proposals[0]?.status, 'PAPER_REVIEW_REQUIRED');
+    assert.equal(scan.worldEquityShadow.fills.length, 0);
+    assert.equal(scan.worldEquityShadow.decisions[0].ruleCode, 'BROKER_EVIDENCE_INCOMPLETE');
     assert.equal(report.proposals[0]?.amountUsd, null);
     assert.equal(Object.hasOwn(WATCHLIST, listing.symbol), false);
     assert.equal(report.papers[0].steps.find(step => step.step === 'outside_lists').evidence.outsideBothLists, true);

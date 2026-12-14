@@ -57,3 +57,48 @@ Contrats fournisseurs pour le [catalogue](https://api-portal.etoro.com/api-refer
 [les cours](https://api-portal.etoro.com/api-reference/market-data/get-instrument-market-rates),
 [l'éligibilité](https://api-portal.etoro.com/api-reference/trading--real/check-instrument-trading-eligibility)
 et [la référence actions](https://support.twelvedata.com/en/articles/5620513-how-to-find-all-available-symbols-at-twelve-data).
+
+## Exécution dans le portefeuille SHADOW
+
+Le scan normal transmet les propositions PAPER admissibles au registre virtuel
+existant et publie le résultat dans `worldEquityShadow`. La route de diagnostic
+`POST /world-equity-scan` effectue uniquement les lectures. Le registre
+`paperPortfolio` conserve les décisions, les fills, les identifiants de cotation
+et la dernière date de signal BUY exécutée pour chaque instrument. Un signal
+quotidien déjà exécuté est ignoré même après la clôture ou le rechargement du
+registre. L'achat virtuel utilise les unités et le coût exact validés pour le
+montant proposé. Le bid/ask représente le spread dans les prix de fill.
+
+L'entrée exige une tendance journalière positive, 20 volumes journaliers
+exploitables et un volume moyen estimé d'au moins 1 million USD par jour
+(volume moyen en unités multiplié par l'ask en USD). La taille vérifiée est
+comparée au cash virtuel net de la réserve et des frais, au plafond de phase et
+aux plafonds par instrument, secteur, zone et devise. Le plafond instrument
+réutilise `MAX_ASSET_WEIGHT_PCT`. Les plafonds secteur, zone et devise valent
+35 %, 60 % et 70 % par défaut, configurables via `SHADOW_WORLD_MAX_SECTOR_PCT`,
+`SHADOW_WORLD_MAX_ZONE_PCT` et `SHADOW_WORLD_MAX_CURRENCY_PCT`. Les positions
+historiques sans classification complète sont comptées intégralement dans
+chaque périmètre concerné. Le journal conserve la contrainte de taille
+déterminante et les motifs de refus.
+
+Les positions gérées sont valorisées au bid frais, à partir de leur ID eToro
+persisté, même si elles cessent d'être achetables. Un recul de 8 % ou une hausse
+de 15 % du bid USD par rapport au prix d'entrée déclenche la fermeture
+virtuelle. Les cours non USD utilisent la convention de cotation vérifiée à
+l'entrée et un taux de conversion récent. La sortie utilise `PAPER_FEE_PCT`
+comme estimation configurée des frais de simulation.
+
+Le rejeu synthétique achète `PAPERTEST.L` pour 10 USD et débite 0,50 USD de
+frais. La position est valorisée à 11 USD, puis vendue à 12 USD avec 0,12 USD
+de frais de sortie. Avec 25 USD au départ, le cash final est de **26,38 USD**,
+les frais cumulés de **0,62 USD** et le résultat réalisé de **+1,38 USD**.
+Le rejeu d'entrée et de sortie conserve exactement deux écritures.
+
+Sur Render, une proposition revue reste bloquée en l'absence de preuve de
+rattachement de l'éligibilité au portefeuille agent, de convention de prix,
+d'incréments de taille, de coûts d'entrée associés au montant exact, de
+taxonomie de l'action et de couverture d'exposition. L'API eToro documente
+un calcul hypothétique des coûts d'ouverture. La clôture y est documentée
+avec des identifiants de positions courtier et annoncée comme non prise en
+charge pour ce champ. Les frais réels de clôture restent à vérifier.
+[Contrat eToro de calcul des coûts](https://api-portal.etoro.com/api-reference/trading--real/get-what-if-trading-cost-breakdown)

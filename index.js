@@ -145,6 +145,7 @@ const { resolveTradingMode, liveBuyReady, demoBuyReady, liveBuyMaxOrderUsd, clas
 const { buildPaperShadowScorecard } = require('./paper-shadow-accounting');
 const traderAdvisory = require('./trader-advisory-policy');
 const { virtualFill } = require('./paper-shadow-execution');
+const { runWorldEquityShadow } = require('./paper-world-equity-execution');
 const traderShadow = require('./trader-shadow-experiment');
 const traderExecution = require('./trader-execution-bridge');
 const tradingAvailability = require('./trading-availability');
@@ -5067,7 +5068,8 @@ function extractPortfolioSummary(portfolioResponse) {
       ? amount + (Number.isFinite(profit) ? profit : 0)
       : null;
     return {
-      asset: assetFromInstrumentId(instrumentId), instrumentId,
+      asset: clientPortfolio.paperMode === true && position.worldEquity === true
+        ? position.asset : assetFromInstrumentId(instrumentId), instrumentId,
       positionId: getPositionId(position), amount, profit,
       estimatedValue: Number.isFinite(estimatedValue) ? roundNumber(Math.max(0, estimatedValue), 4) : null,
       units: getFirstNumber(position, ["units", "Units", "amountInUnits", "AmountInUnits"]),
@@ -8710,7 +8712,8 @@ function recordPaperSnapshot(marketSummary, source = "paper-mark", force = false
   const staleAssets = [];
   const marketClosedAssets = [];
   for (const [asset, position] of Object.entries(paper.positions || {})) {
-    const quote = marketSummary?.ratesByAsset?.[asset] || null;
+    const rate = marketSummary?.ratesByAsset?.[asset] || null;
+    const quote = position.worldEquity && rate?.worldEquity !== true ? null : rate;
     const knownPrice = Number(quote?.mid ?? position.currentPrice);
     if (!Number.isFinite(knownPrice) || knownPrice <= 0) missingAssets.push(asset);
     if (quote?.priceStatus === "MARKET_CLOSED" && Number.isFinite(Number(quote.ageMinutes)) && Number(quote.ageMinutes) >= 0) {
@@ -8783,7 +8786,9 @@ function markPaperPortfolio(marketSummary) {
   if (!paper) return null;
   for (const position of Object.values(paper.positions || {})) {
     const price = Number(marketSummary?.ratesByAsset?.[position.asset]?.mid);
-    if (Number.isFinite(price) && price > 0) {
+    if (Number.isFinite(price) && price > 0 &&
+        (!position.worldEquity || (marketSummary?.ratesByAsset?.[position.asset]?.worldEquity === true &&
+          marketSummary.ratesByAsset[position.asset].instrumentId === position.worldEquity.instrumentId))) {
       position.currentPrice = price;
       position.currentValue = position.units * price;
       position.unrealizedPnl = position.currentValue - position.costBasis;
@@ -8799,8 +8804,9 @@ function paperPortfolioResponse() {
   const paper = runtimeState.paperPortfolio;
   if (!paper) return { status: 200, ok: true, data: { clientPortfolio: { positions: [], ordersForOpen: [], ordersForClose: [], orders: [], credit: PAPER_STARTING_CASH_USD } } };
   const positions = Object.values(paper.positions || {}).map((position, index) => ({
-    instrumentID: WATCHLIST[position.asset], positionID: 900000000 + index,
-    amount: roundNumber(position.costBasis, 4), profit: roundNumber((position.currentValue || position.costBasis) - position.costBasis, 4),
+    instrumentID: position.worldEquity?.instrumentId ?? WATCHLIST[position.asset], positionID: 900000000 + index,
+    ...(position.worldEquity ? { asset: position.asset, worldEquity: true } : {}),
+    amount: roundNumber(position.costBasis, 4), profit: roundNumber((position.currentValue ?? position.costBasis) - position.costBasis, 4),
     units: roundNumber(position.units, 8), openRate: roundNumber(position.averageEntryPrice, 6), currentRate: roundNumber(position.currentPrice, 6)
   }));
   return { status: 200, ok: true, data: { clientPortfolio: { positions, ordersForOpen: [], ordersForClose: [], orders: [], credit: roundNumber(paper.cash, 4), paperMode: true } } };
@@ -8918,6 +8924,9 @@ function recordPaperCashFlow({ type, amount, idempotencyKey } = {}) {
 }
 
 function executePaperOrder(asset, side, amount, marketData) {
+  if (runtimeState.paperPortfolio?.positions?.[asset]?.worldEquity) {
+    return { ok: false, skipped: true, reason: "MANAGED_BY_WORLD_EQUITY_SHADOW", executionAttempted: false };
+  }
   const marketCheck = isMarketRateTradable(marketData, asset);
   if (!marketCheck.ok) return { ok: false, skipped: true, reason: `Simulation bloquée: ${marketCheck.reason}`, reasonCode: marketCheck.code, executionAttempted: false };
   const filled = virtualFill(runtimeState.paperPortfolio, { asset, side, amount }, getMarketRateForAsset(marketData, asset), {
@@ -14894,6 +14903,17 @@ const worldEquityUniverse = createWorldEquityUniverse({
       { label: "Twelve Data equity classification", retries: 0, timeoutMs: 4000 });
     return response.ok ? data : null;
   } : undefined,
+  fetchFx: SECONDARY_DATA_ENABLED ? async currency => {
+    const symbol = `${currency}/USD`;
+    const params = new URLSearchParams({ symbol });
+    const { response, data } = await fetchJsonWithRetry(`https://api.twelvedata.com/exchange_rate?${params}`,
+      { method: "GET", headers: { Authorization: `apikey ${TWELVE_DATA_API_KEY}` }, redirect: "error" },
+      { label: "Twelve Data currency conversion", retries: 0, timeoutMs: 4000 });
+    if (!response.ok || data?.symbol !== symbol || !Number.isFinite(data.rate) || data.rate <= 0 ||
+        !Number.isSafeInteger(data.timestamp) || data.timestamp <= 0 || data.timestamp > Date.now() / 1000) return undefined;
+    return { fxToUsd: data.rate, fxAt: new Date(data.timestamp * 1000).toISOString(),
+      fxCurrency: currency, fxSource: "TWELVE_DATA_EXCHANGE_RATE" };
+  } : undefined,
   async analyze(row, get) {
     const cached = worldTechnicalCache.get(row.instrumentId);
     if (cached?.symbol === row.symbol && isTechnicalCacheFresh(cached)) {
@@ -14914,6 +14934,7 @@ const worldEquityUniverse = createWorldEquityUniverse({
     const technical = analyzeCandleSeries(candles, interval);
     if (!technical.complete) return { reason: "INSUFFICIENT_VALID_CANDLES", observations: candles.length };
     const report = { technical, fetchedAt: nowIso(), latestCandleAt: candles.at(-1).date,
+      verifiedVolumeDays: candles.slice(-20).filter(candle => Number.isFinite(candle.volume) && candle.volume > 0).length,
       source: "ETORO_HISTORICAL_CANDLES", cacheHit: false };
     if (worldTechnicalCache.size >= 120) worldTechnicalCache.delete(worldTechnicalCache.keys().next().value);
     worldTechnicalCache.set(row.instrumentId, { symbol: row.symbol, fetchedAt: report.fetchedAt, report });
@@ -14940,7 +14961,10 @@ async function runWorldEquityCycle({ realPortfolio, realSummary, portfolioSummar
 
   return worldEquityUniverse.cycle({
     mode: TRADING_MODE, watchlist: WATCHLIST, allowedAssets: [...TRADE_ALLOWED_ASSETS],
-    excludedAssets: exclusions, positions, maxQuoteAgeMs: MAX_RATE_AGE_MINUTES * 60000,
+    excludedAssets: exclusions, positions,
+    managedPositions: PAPER_TRADING_ENABLED ? Object.values(runtimeState.paperPortfolio?.positions || {})
+      .filter(position => position.worldEquity).map(position => position.worldEquity) : [],
+    maxQuoteAgeMs: MAX_RATE_AGE_MINUTES * 60000,
     paperEvidence(candidate) {
       const owned = exposure?.owned;
       const directCoverage = owned?.coverage === "COMPLETE" && !owned.unreconstructedRisk.length &&
@@ -14964,6 +14988,45 @@ async function runWorldEquityCycle({ realPortfolio, realSummary, portfolioSummar
       };
     }
   });
+}
+
+function applyWorldEquityShadow(context, report, { legacyFilled = false, source } = {}) {
+  if (!PAPER_TRADING_ENABLED || !runtimeState.paperPortfolio) return null;
+  const summary = extractPortfolioSummary(paperPortfolioResponse());
+  const phase = getProgressiveOrderPolicy(summary);
+  const risk = buildRiskBudgetState(summary);
+  const stats = getExecutionStats24h();
+  const buyVeto = legacyFilled ? "LEGACY_SHADOW_ORDER_FILLED" :
+    risk.newBuyBlocked ? risk.blocks.join(",") :
+    context.foundationAgents?.healthAgent?.circuitBreakerOpen ? "HEALTH_CIRCUIT_OPEN" :
+    stats.total >= MAX_EXECUTED_ORDERS_24H || stats.buys >= MAX_BUYS_24H ? "ORDER_LIMIT" :
+    stats.hoursSinceLastExecution !== null && stats.hoursSinceLastExecution < MIN_HOURS_BETWEEN_EXECUTIONS ? "EXECUTION_COOLDOWN" : null;
+  const percentage = (name, fallback) => clampNumber(Number(process.env[name] || fallback), 0, 100);
+  const result = runWorldEquityShadow({
+    mode: TRADING_MODE, paper: runtimeState.paperPortfolio, report, buyVeto,
+    marketQuotes: context.marketSummary.ratesByAsset, limit: PAPER_LEDGER_LIMIT,
+    policy: {
+      maxQuoteAgeMs: MAX_RATE_AGE_MINUTES * 60000,
+      maxPositions: MAX_OPEN_POSITIONS,
+      maxOrderUsd: Math.min(MAX_ORDER_USD, phase.maximumOrderUsd),
+      reservePct: MIN_CASH_RESERVE_PCT,
+      caps: { instrument: MAX_ASSET_WEIGHT_PCT, sector: percentage("SHADOW_WORLD_MAX_SECTOR_PCT", 35),
+        zone: percentage("SHADOW_WORLD_MAX_ZONE_PCT", 60), currency: percentage("SHADOW_WORLD_MAX_CURRENCY_PCT", 70) },
+      minAverageTurnoverUsd: 1000000, stopLossPct: 8, takeProfitPct: 15, exitFeePct: PAPER_FEE_PCT
+    }
+  });
+  runtimeState.paperPortfolio = result.paper;
+  for (const fill of result.fills) {
+    addExecutionHistory({ type: fill.type, asset: fill.asset, amount: fill.amount, price: fill.price,
+      mode: "PAPER", orderId: fill.id, source: "WORLD_EQUITY_SHADOW" });
+    addAudit("PAPER_WORLD_EQUITY_FILLED", fill);
+  }
+  context.marketSummary = { ...context.marketSummary, ratesByAsset: { ...context.marketSummary.ratesByAsset, ...result.marks } };
+  markPaperPortfolio(context.marketSummary);
+  context.decisionPortfolio = paperPortfolioResponse();
+  context.portfolioSummary = extractPortfolioSummary(context.decisionPortfolio);
+  recordEquitySnapshot(context.portfolioSummary, `${source}-post-execution`);
+  return { decisions: result.decisions, fills: result.fills };
 }
 
 async function scanMarket(source = "manual-scan") {
@@ -15005,7 +15068,9 @@ async function scanMarket(source = "manual-scan") {
       } else decisionRaw = await decide();
     } catch (error) {
       addLog({ source, event: "AI_DECISION_ERROR", tradingMode: TRADING_MODE, error: error.message, foundationAgents: context.foundationAgents, memory: memoryStatus() });
-      return { version: VERSION, source, trading_mode: TRADING_MODE, error: "Erreur décision IA", details: error.message, worldEquities };
+      const worldEquityShadow = applyWorldEquityShadow(context, worldEquities, { source });
+      return { version: VERSION, source, trading_mode: TRADING_MODE, error: "Erreur décision IA", details: error.message,
+        worldEquities, worldEquityShadow };
     }
 
     const decisionAsset = String(decisionRaw?.asset || "NONE").toUpperCase();
@@ -15148,12 +15213,9 @@ async function scanMarket(source = "manual-scan") {
       recordPaperDecision({ proposedDecision: decisionRaw, control, marketEvidence, execution });
     }
 
-    if (PAPER_TRADING_ENABLED) {
-      markPaperPortfolio(context.marketSummary);
-      context.decisionPortfolio = paperPortfolioResponse();
-      context.portfolioSummary = extractPortfolioSummary(context.decisionPortfolio);
-      recordEquitySnapshot(context.portfolioSummary, `${source}-post-execution`);
-    }
+    const worldEquityShadow = applyWorldEquityShadow(context, worldEquities, {
+      legacyFilled: execution?.simulated === true && execution?.ok === true, source
+    });
 
     const decisionDiagnostics = buildDecisionDiagnostics(context, decisionRaw, control);
     const result = {
@@ -15170,6 +15232,7 @@ async function scanMarket(source = "manual-scan") {
       portfolioSummary: context.portfolioSummary,
       traderShadowMeasurement,
       worldEquities,
+      worldEquityShadow,
       decisionAgentRaw: decisionRaw,
       riskController: control,
       decision: control.finalDecision,
