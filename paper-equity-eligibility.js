@@ -2,6 +2,7 @@
 
 const money = value => Number.isFinite(value) && value >= 0;
 const positive = value => money(value) && value > 0;
+const MAX_PAPER_SPREAD_BPS = 70;
 const fresh = (at, now, maxAgeMs) => {
   const age = now - Date.parse(at);
   return age >= 0 && age <= maxAgeMs;
@@ -64,6 +65,10 @@ function assessPaperEquity({
   const priced = quote?.instrumentId === instrumentId && positive(quote?.bid) &&
     positive(quote?.ask) && quote.ask >= quote.bid && fresh(quote?.observedAt, now, maxAgeMs) && quote.source;
   step('price', priced ? null : 'FRESH_EXACT_ETORO_BID_ASK_REQUIRED', { quote });
+  const spreadBps = priced ? (quote.ask - quote.bid) / (quote.ask / 2 + quote.bid / 2) * 10000 : null;
+  step('quote_spread', spreadBps === null ? 'SPREAD_UNVERIFIED' :
+    spreadBps > MAX_PAPER_SPREAD_BPS ? 'WIDE_SPREAD' : null,
+    { spreadBps, maxSpreadBps: MAX_PAPER_SPREAD_BPS });
   const unit = quote?.unit;
   const currency = quote?.currency;
   const unitKnown = Boolean(quote?.unitSource) && /^[A-Z]{3}$/.test(currency || '') &&

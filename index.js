@@ -14887,6 +14887,13 @@ const worldEquityUniverse = createWorldEquityUniverse({
     { method: "GET", headers: etoroHeaders(), redirect: "error" },
     { label: "eToro world-equity market data", retries: 0, timeoutMs }),
   eligibilityRegistry: instrumentEligibilityRegistry,
+  fetchSecurity: SECONDARY_DATA_ENABLED ? async ({ symbol, mic }) => {
+    const params = new URLSearchParams({ symbol, exchange: mic });
+    const { response, data } = await fetchJsonWithRetry(`https://api.twelvedata.com/stocks?${params}`,
+      { method: "GET", headers: { Authorization: `apikey ${TWELVE_DATA_API_KEY}` }, redirect: "error" },
+      { label: "Twelve Data equity classification", retries: 0, timeoutMs: 4000 });
+    return response.ok ? data : null;
+  } : undefined,
   async analyze(row, get) {
     const cached = worldTechnicalCache.get(row.instrumentId);
     if (cached?.symbol === row.symbol && isTechnicalCacheFresh(cached)) {
@@ -14980,6 +14987,9 @@ async function scanMarket(source = "manual-scan") {
   runtimeState.scanRunning = true;
   try {
     const context = await buildRuntimeContext(source);
+    const worldEquities = await runWorldEquityCycle(context).catch(() => ({
+      status: "WORLD_EQUITY_CYCLE_FAILED", executionAttempted: false
+    }));
     let decisionRaw;
     let aiDecisionCost = null;
     try {
@@ -14995,7 +15005,7 @@ async function scanMarket(source = "manual-scan") {
       } else decisionRaw = await decide();
     } catch (error) {
       addLog({ source, event: "AI_DECISION_ERROR", tradingMode: TRADING_MODE, error: error.message, foundationAgents: context.foundationAgents, memory: memoryStatus() });
-      return { version: VERSION, source, trading_mode: TRADING_MODE, error: "Erreur décision IA", details: error.message };
+      return { version: VERSION, source, trading_mode: TRADING_MODE, error: "Erreur décision IA", details: error.message, worldEquities };
     }
 
     const decisionAsset = String(decisionRaw?.asset || "NONE").toUpperCase();
@@ -15145,9 +15155,6 @@ async function scanMarket(source = "manual-scan") {
       recordEquitySnapshot(context.portfolioSummary, `${source}-post-execution`);
     }
 
-    const worldEquities = await runWorldEquityCycle(context).catch(() => ({
-      status: "WORLD_EQUITY_CYCLE_FAILED", executionAttempted: false
-    }));
     const decisionDiagnostics = buildDecisionDiagnostics(context, decisionRaw, control);
     const result = {
       version: VERSION,

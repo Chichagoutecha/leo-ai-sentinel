@@ -15,18 +15,23 @@ const rawEligibility = {
   leverageConfigs: [{ settlementType: 'REAL', direction: 'LONG', leverageValues: [1], isPotential: false, minPositionAmount: 5 }]
 };
 
-async function paperFixture() {
+function fixtureRegistry(clock = () => now, requests = []) {
   const broker = createEligibilityClient({
     env: { ETORO_API_KEY: 'synthetic-api-secret', ETORO_USER_KEY: 'synthetic-user-secret' },
-    clock: () => now,
+    clock,
     fetchImpl: async (url, options) => {
+      requests.push([options.method, new URL(url).pathname]);
       assert.equal(url, 'https://public-api.etoro.com/api/v2/trading/info/eligibility');
       assert.equal(options.method, 'POST');
       assert.deepEqual(JSON.parse(options.body), { instrumentIds: [123], symbols: [], currency: 'USD' });
       return Response.json({ currency: 'USD', eligibilities: [rawEligibility], notFoundInstrumentIds: [], notFoundSymbols: [] });
     }
   });
-  const registry = createEligibilityRegistry({ client: broker, clock: () => now });
+  return createEligibilityRegistry({ client: broker, clock });
+}
+
+async function paperFixture() {
+  const registry = fixtureRegistry();
   await registry.refresh({ instrumentIds: [123] });
   const eligibility = registry.inspect(listing);
   return {
@@ -194,29 +199,142 @@ test('without credentials the report preserves held IDs and performs zero provid
   assert.equal(report.executionAttempted, false);
 });
 
-test('the authenticated PAPER route runs only the world cycle and publishes its report', async () => {
+test('one cycle discovers, analyzes and proposes an ordinary PAPER equity outside both lists', async () => {
+  const evidence = await paperFixture();
+  const requests = [];
+  const stock = { instrumentId: 123, internalSymbolFull: listing.symbol, exchangeID: 1,
+    instrumentTypeID: 5, isActiveInPlatform: true, isDelisted: false,
+    isHiddenFromClient: false, isInternalInstrument: false };
+  const path = '/api/v1/market-data';
+  const universe = createWorldEquityUniverse({
+    dataOrigin: 'SYNTHETIC', marketCredentialsAvailable: () => true, clock: () => now,
+    eligibilityRegistry: fixtureRegistry(() => now, requests),
+    async request(endpoint) {
+      const url = new URL(endpoint);
+      requests.push(['GET', url.pathname]);
+      const responses = {
+        [path + '/exchanges']: { exchangeInfo: [{ exchangeID: 1, exchangeDescription: 'London' }] },
+        [path + '/instrument-types']: { instrumentTypes: [{ instrumentTypeID: 5, instrumentTypeDescription: 'Stocks' }] },
+        [path + '/search']: { page: 1, pageSize: Number(url.searchParams.get('pageSize')), totalItems: 1, items: [stock] },
+        [path + '/instruments/rates']: { rates: [{ instrumentID: 123, bid: 798, ask: 800, date: at }] },
+        [path + '/instruments/123/history/candles/desc/OneDay/60']: { candles: 60 }
+      };
+      assert.ok(Object.hasOwn(responses, url.pathname), url.pathname);
+      return { response: { ok: true }, data: responses[url.pathname] };
+    },
+    async analyze(row, get) {
+      assert.deepEqual(await get('/../../trading/execution/market-open-orders/by-amount', {}),
+        { reason: 'READ_ONLY_PATH_REQUIRED' });
+      const response = await get(`/instruments/${row.instrumentId}/history/candles/desc/OneDay/60`, {});
+      return { technical: { observations: response.data.candles } };
+    },
+    async fetchSecurity(reference) {
+      assert.deepEqual(reference, { mic: 'XLON', symbol: 'PAPERTEST' });
+      return { status: 'ok', data: [{ symbol: 'PAPERTEST', mic_code: 'XLON', type: 'Common Stock' }] };
+    }
+  });
+  const { security, ...paperEvidence } = evidence;
+  const report = await universe.cycle({ mode: 'PAPER', watchlist: { OTHER: 20 },
+    allowedAssets: ['OTHER'], paperEvidence });
+  assert.deepEqual(report.totals, { discovered: 1, analyzed: 1, deferred: 0, blocked: 0 });
+  assert.equal(report.analyses[0].instrumentId, 123);
+  assert.equal(report.papers[0].steps.find(step => step.step === 'security_type').evidence.security.source, 'TWELVE_DATA_STOCKS');
+  assert.equal(report.papers[0].steps.find(step => step.step === 'outside_lists').evidence.outsideBothLists, true);
+  assert.deepEqual(report.proposals.map(({ spreadBps, ...item }) => item), [{
+    mode: 'PAPER', action: 'BUY', symbol: listing.symbol, instrumentId: 123,
+    venue: 'London', status: 'PAPER_ELIGIBLE', amountUsd: 10, executionAttempted: false
+  }]);
+  assert.deepEqual(requests.map(([method, pathname]) => method + ' ' + pathname), [
+    'GET ' + path + '/exchanges', 'GET ' + path + '/instrument-types',
+    'GET ' + path + '/search', 'GET ' + path + '/instruments/123/history/candles/desc/OneDay/60',
+    'GET ' + path + '/search', 'GET ' + path + '/instruments/rates',
+    'POST /api/v2/trading/info/eligibility'
+  ]);
+});
+
+test('the normal authenticated PAPER scan reports world equities and never calls order endpoints', async () => {
   process.env.TRADING_MODE = 'PAPER';
   process.env.BOT_SECRET = 'fixture-local-world-universe';
-  delete process.env.ETORO_API_KEY;
-  delete process.env.ETORO_USER_KEY;
+  process.env.ETORO_API_KEY = 'synthetic-api-secret';
+  process.env.ETORO_USER_KEY = 'synthetic-user-secret';
+  process.env.OPENAI_API_KEY = 'synthetic-ai-secret';
+  process.env.TWELVE_DATA_API_KEY = 'synthetic-data-secret';
+  const providerCalls = [];
+  const originalFetch = global.fetch;
+  global.fetch = async (url, options = {}) => {
+    const endpoint = new URL(url);
+    const { pathname, searchParams, hostname } = endpoint;
+    providerCalls.push({ hostname, pathname, method: options.method || 'GET' });
+    if (hostname === 'api.twelvedata.com' && pathname === '/stocks') {
+      return Response.json({ status: 'ok', data: [{ symbol: 'PAPERTEST', mic_code: 'XLON', type: 'Common Stock' }] });
+    }
+    if (hostname !== 'public-api.etoro.com') return Response.json({}, { status: 404 });
+    if (pathname.endsWith('/pnl')) return Response.json({ clientPortfolio: {
+      positions: [], credit: 100, ordersForOpen: [], ordersForClose: [], orders: []
+    } });
+    if (pathname.endsWith('/exchanges')) return Response.json({ exchangeInfo: [{ exchangeID: 1, exchangeDescription: 'London' }] });
+    if (pathname.endsWith('/instrument-types')) return Response.json({ instrumentTypes: [{ instrumentTypeID: 5, instrumentTypeDescription: 'Stocks' }] });
+    if (pathname.endsWith('/search')) return Response.json({ page: 1, pageSize: Number(searchParams.get('pageSize')),
+      totalItems: 1, items: [{ instrumentId: 123, internalSymbolFull: listing.symbol, exchangeID: 1,
+        instrumentTypeID: 5, isActiveInPlatform: true, isDelisted: false, isHiddenFromClient: false, isInternalInstrument: false }] });
+    if (pathname.endsWith('/rates')) return Response.json({ rates: [
+      { instrumentID: 123, bid: 798, ask: 800, date: new Date().toISOString() }
+    ] });
+    if (pathname.endsWith('/eligibility')) return Response.json({ currency: 'USD', eligibilities: [rawEligibility],
+      notFoundInstrumentIds: [], notFoundSymbols: [] });
+    const candlePath = pathname.match(/\/instruments\/123\/history\/candles\/desc\/([^/]+)\/(\d+)$/);
+    if (candlePath) {
+      const [, interval, count] = candlePath;
+      const candles = Array.from({ length: Number(count) }, (_, index) => ({
+        instrumentID: 123, open: 100, high: 102, low: 98, close: 100 + index / 1000, volume: 1000,
+        fromDate: new Date(Date.now() - (index + 1) * 86400000).toISOString()
+      }));
+      return Response.json({ interval, candles: [{ instrumentId: 123, candles }] });
+    }
+    return Response.json({}, { status: 404 });
+  };
+  const ai = require('node:http').createServer((_request, response) => {
+    const decision = { decision: 'HOLD', asset: 'NONE', amount_usd: 0, confidence: 90, reason: 'Fixture',
+      risk_check: 'passed', council_alignment: 'not_applicable', supporting_agents: [],
+      opposing_agents: [], disagreement_summary: '' };
+    response.writeHead(200, { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(decision) } }] }));
+  });
+  ai.listen(0, '127.0.0.1');
+  await require('node:events').once(ai, 'listening');
+  process.env.OPENAI_BASE_URL = `http://127.0.0.1:${ai.address().port}/v1`;
   const { app, runtimeState, WATCHLIST } = require('./index');
-  const before = JSON.stringify(runtimeState.paperPortfolio);
   const server = app.listen(0, '127.0.0.1');
   try {
     await require('node:events').once(server, 'listening');
     const base = `http://127.0.0.1:${server.address().port}`;
     const headers = { 'x-bot-secret': process.env.BOT_SECRET };
-    const response = await fetch(base + '/world-equity-scan', { method: 'POST', headers });
-    assert.equal(response.status, 200);
-    const report = await response.json();
-    assert.equal(report.status, 'CREDENTIALS_ABSENT');
-    assert.equal(report.executionAttempted, false);
-    const status = await fetch(base + '/world-equity-status', { headers }).then(res => res.json());
+    const scan = await originalFetch(base + '/scan', { headers }).then(res => res.json());
+    const report = scan.worldEquities;
+    assert.equal(scan.decision?.decision, 'HOLD', JSON.stringify(scan).slice(0, 1000));
+    assert.equal(report?.status, 'CYCLE_COMPLETE');
+    assert.deepEqual(report.totals, { discovered: 1, analyzed: 1, deferred: 0, blocked: 0 });
+    assert.equal(report.proposals[0]?.status, 'PAPER_REVIEW_REQUIRED');
+    assert.equal(report.proposals[0]?.amountUsd, null);
+    assert.equal(Object.hasOwn(WATCHLIST, listing.symbol), false);
+    assert.equal(report.papers[0].steps.find(step => step.step === 'outside_lists').evidence.outsideBothLists, true);
+    assert.deepEqual(report.venues[0].paperBlockedReasons.ELIGIBILITY_NOT_BOUND_TO_AGENT_PORTFOLIO, 1);
+    const before = JSON.stringify(runtimeState.paperPortfolio);
+    const status = await originalFetch(base + '/world-equity-status', { headers }).then(res => res.json());
     assert.deepEqual(status.report, report);
+    const dedicated = await originalFetch(base + '/world-equity-scan', { method: 'POST', headers }).then(res => res.json());
+    assert.equal(dedicated.status, 'CYCLE_COMPLETE');
     assert.equal(JSON.stringify(runtimeState.paperPortfolio), before);
-    for (const symbol of ['LSEG.L', 'AI.PA', '0700.HK']) assert.equal(Object.hasOwn(WATCHLIST, symbol), false);
+    const brokerCalls = providerCalls.filter(call => call.hostname === 'public-api.etoro.com');
+    assert.ok(brokerCalls.some(call => call.pathname === '/api/v2/trading/info/eligibility'));
+    assert.ok(brokerCalls.every(({ method, pathname }) =>
+      (method === 'GET' && (/^\/api\/v1\/market-data\//.test(pathname) || pathname.endsWith('/pnl'))) ||
+      (method === 'POST' && pathname === '/api/v2/trading/info/eligibility')), JSON.stringify(brokerCalls));
   } finally {
+    global.fetch = originalFetch;
     server.close();
     server.closeAllConnections();
+    ai.close();
+    ai.closeAllConnections();
   }
 });
