@@ -1,9 +1,10 @@
 'use strict';
 // Shared deterministic virtual fill accounting. No broker or network capability.
 const finite = v => typeof v === 'number' && Number.isFinite(v);
-function virtualFill(paper, decision, quote, { now, orderId, feePct, slippageBps, tradable = false, allowReinforcement = false } = {}) {
+function virtualFill(paper, decision, quote, { now, orderId, feePct, feeUsd, slippageBps, tradable = false, allowReinforcement = false } = {}) {
   const skip = reason => ({ paper, result: { ok: false, skipped: true, simulated: true, executionAttempted: false, reason } });
   if (!paper || !finite(now) || !finite(feePct) || feePct < 0 || !finite(slippageBps) || slippageBps < 0 || slippageBps >= 10000) return skip('INVALID_SIMULATION_CONFIGURATION');
+  if (feeUsd !== undefined && (!finite(feeUsd) || feeUsd < 0)) return skip('INVALID_EXACT_FEE');
   if (!tradable) return skip('QUOTE_NOT_TRADABLE');
   const side = decision?.side, asset = decision?.asset;
   if (!['BUY', 'SELL'].includes(side) || typeof asset !== 'string' || !/^[A-Z0-9.:-]{1,32}$/.test(asset)) return skip('INVALID_VIRTUAL_DECISION');
@@ -17,9 +18,10 @@ function virtualFill(paper, decision, quote, { now, orderId, feePct, slippageBps
   let order;
   if (side === 'BUY') {
     if (position && !allowReinforcement) return skip('VIRTUAL_POSITION_ALREADY_OPEN');
-    const amount = decision.amount;
-    if (!finite(amount) || amount <= 0) return skip('INVALID_VIRTUAL_AMOUNT');
-    const fee = amount * feePct / 100, totalCost = amount + fee, units = amount / price;
+    const units = decision.units ?? decision.amount / price;
+    const amount = decision.units === undefined ? decision.amount : units * price;
+    if (!finite(units) || units <= 0 || !finite(amount) || amount <= 0) return skip('INVALID_VIRTUAL_AMOUNT');
+    const fee = feeUsd ?? amount * feePct / 100, totalCost = amount + fee;
     if (!finite(next.cash) || next.cash < totalCost) return skip('INSUFFICIENT_VIRTUAL_CASH');
     const oldUnits = position?.units || 0, oldCost = position?.costBasis || 0;
     next.cash -= totalCost; next.feesPaid = (next.feesPaid || 0) + fee;
@@ -35,7 +37,8 @@ function virtualFill(paper, decision, quote, { now, orderId, feePct, slippageBps
     const units = decision.units ?? position.units;
     if (!finite(units) || units <= 0 || units > position.units) return skip('INVALID_REDUCTION_UNITS');
     const fraction = units / position.units, basis = position.costBasis * fraction;
-    const gross = units * price, fee = gross * feePct / 100, proceeds = gross - fee, pnl = proceeds - basis;
+    const gross = units * price, fee = feeUsd ?? gross * feePct / 100, proceeds = gross - fee, pnl = proceeds - basis;
+    if (proceeds < 0) return skip('EXIT_FEE_EXCEEDS_PROCEEDS');
     const slippageCost = Math.max(0, (reference - price) * units);
     next.cash += proceeds; next.realizedPnl = (next.realizedPnl || 0) + pnl;
     next.feesPaid = (next.feesPaid || 0) + fee; next.slippageCost = (next.slippageCost || 0) + slippageCost;
