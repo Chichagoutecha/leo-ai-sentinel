@@ -1409,36 +1409,7 @@ let lastMemoryCompaction = null;
 let lastMemoryError = null;
 let saveTimer = null;
 
-const WATCHLIST = {
-  NVDA: 8760,
-  AMD: 1832,
-  ORCL: 1135,
-  MSFT: 8757,
-  GOOG: 8758,
-  AMZN: 8753,
-  BABA: 2490,
-  COIN: 9401,
-  PLTR: 7991,
-  RKLB: 14320,
-  IONQ: 13596,
-  ASTS: 10088,
-  BTC: 100109,
-  ETH: 100001,
-  SOL: 100063,
-
-  SPY: 3417,
-  QQQ: 3418,
-  GLD: 15634,
-  TLT: 3020,
-  SHY: 3100,
-  XLV: 3017,
-  XLP: 3022,
-  XLE: 3008,
-  "BRK.B": 2870,
-  JPM: 13624,
-  PANW: 9422,
-  CRWD: 9419
-};
+const WATCHLIST = require("./watched-instruments");
 const CRYPTO_ASSETS = new Set(["BTC", "ETH", "SOL"]);
 const MARKET_TIME_ZONE = "America/New_York";
 const US_REGULAR_SESSION_OPEN_MINUTE = 9 * 60 + 30;

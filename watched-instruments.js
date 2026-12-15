@@ -1,0 +1,34 @@
+'use strict';
+
+const WATCHLIST = {
+  NVDA: 8760,
+  AMD: 1832,
+  ORCL: 1135,
+  MSFT: 8757,
+  GOOG: 8758,
+  AMZN: 8753,
+  BABA: 2490,
+  COIN: 9401,
+  PLTR: 7991,
+  RKLB: 14320,
+  IONQ: 13596,
+  ASTS: 10088,
+  BTC: 100109,
+  ETH: 100001,
+  SOL: 100063,
+
+  SPY: 3417,
+  QQQ: 3418,
+  GLD: 15634,
+  TLT: 3020,
+  SHY: 3100,
+  XLV: 3017,
+  XLP: 3022,
+  XLE: 3008,
+  "BRK.B": 2870,
+  JPM: 13624,
+  PANW: 9422,
+  CRWD: 9419
+};
+
+module.exports = WATCHLIST;

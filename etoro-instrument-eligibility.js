@@ -2,6 +2,7 @@
 const { randomUUID } = require('node:crypto');
 const ENDPOINT = 'https://public-api.etoro.com/api/v2/trading/info/eligibility';
 const SOURCE = 'https://api-portal.etoro.com/api-reference/trading--real/check-instrument-trading-eligibility';
+const DEMO_ENDPOINT = 'https://public-api.etoro.com/api/v2/trading/info/demo/eligibility';
 const validId = v => Number.isInteger(v) && v > 0 && v <= 2147483647;
 const validSymbol = v => typeof v === 'string' && /^[A-Z0-9][A-Z0-9.:-]{0,31}$/.test(v);
 const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
@@ -74,7 +75,10 @@ function normalizeResponse(data, request, isSecret) {
   const missing = request.instrumentIds.some(id => !records.some(r => r.instrumentId === id) && !data.notFoundInstrumentIds.includes(id)) || request.symbols.some(symbol => !records.some(r => r.symbol === symbol) && !data.notFoundSymbols.includes(symbol));
   return { status: missing ? 'PARTIAL' : 'AVAILABLE', reason: missing ? 'REQUESTED_INSTRUMENTS_OMITTED' : null, records, notFoundInstrumentIds: [...data.notFoundInstrumentIds], notFoundSymbols: [...data.notFoundSymbols] };
 }
-function createEligibilityClient({ env = process.env, fetchImpl = global.fetch, clock = Date.now, timeoutMs = 8000 } = {}) {
+function createEligibilityClient({ env = process.env, fetchImpl = global.fetch, clock = Date.now,
+  timeoutMs = 8000, demo = false, demoBearer = null } = {}) {
+  const endpoint = demo ? DEMO_ENDPOINT : ENDPOINT;
+  const documentation = demo ? SOURCE.replace('trading--real', 'trading--demo') : SOURCE;
   let session = null, generation = 0, blockedUntil = 0;
   const times = [];
   function sync() {
@@ -87,21 +91,23 @@ function createEligibilityClient({ env = process.env, fetchImpl = global.fetch, 
     session: sync,
     async check(input) {
       const request = validateRequest(input), context = sync();
-      const base = { context, source: ENDPOINT, documentation: SOURCE, currency: request.currency, fetchedAt: new Date(clock()).toISOString(), httpStatus: null };
-      if (context.environment !== 'REAL') return { ...base, status: 'UNAVAILABLE', reason: 'REAL_ENDPOINT_ONLY', records: [] };
-      if (!session[0] || !session[1]) return { ...base, status: 'NOT_TESTED', reason: 'CREDENTIALS_ABSENT', records: [] };
+      const base = { context, source: endpoint, documentation, currency: request.currency, fetchedAt: new Date(clock()).toISOString(), httpStatus: null };
+      if (context.environment !== (demo ? 'DEMO' : 'REAL')) return { ...base, status: 'UNAVAILABLE', reason: demo ? 'DEMO_ENDPOINT_ONLY' : 'REAL_ENDPOINT_ONLY', records: [] };
+      if (!(demo && demoBearer) && (!session[0] || !session[1])) return { ...base, status: 'NOT_TESTED', reason: 'CREDENTIALS_ABSENT', records: [] };
       if (clock() < blockedUntil) return { ...base, status: 'RATE_LIMITED', reason: 'PROVIDER_COOLDOWN', records: [] };
       while (times.length && clock() - times[0] >= 60000) times.shift();
       if (times.length >= 20) return { ...base, status: 'RATE_LIMITED', reason: 'LOCAL_QUOTA', records: [] };
       times.push(clock());
       const credentials = session.slice(0, 2);
-      const isSecret = value => credentials.some(secret => typeof secret === 'string' && secret.length > 0 && String(value).includes(secret));
+      const bearer = demo ? demoBearer : null;
+      const isSecret = value => [...credentials, bearer].some(secret => typeof secret === 'string' && secret.length > 0 && String(value).includes(secret));
+      const auth = bearer ? { Authorization: 'Bearer ' + bearer } : { 'x-api-key': credentials[0], 'x-user-key': credentials[1] };
       const controller = new AbortController();
       const duration = Number.isFinite(timeoutMs) ? Math.max(10, Math.min(timeoutMs, 10000)) : 8000;
       const timer = setTimeout(() => controller.abort(), duration);
       try {
-        const response = await fetchImpl(ENDPOINT, { method: 'POST', redirect: 'error', signal: controller.signal,
-          headers: { 'Content-Type': 'application/json', 'x-api-key': credentials[0], 'x-user-key': credentials[1], 'x-request-id': randomUUID() }, body: JSON.stringify(request) });
+        const response = await fetchImpl(endpoint, { method: 'POST', redirect: 'error', signal: controller.signal,
+          headers: { ...auth, 'Content-Type': 'application/json', 'x-request-id': randomUUID() }, body: JSON.stringify(request) });
         base.httpStatus = response.status;
         if (!response.ok) {
           if (response.status === 429) {
