@@ -134,13 +134,36 @@ function createWorldEquityUniverse({ request, analyze, eligibilityRegistry, mark
     return catalog;
   }
 
+  async function verifyDemoListing(candidate, deadline = clock() + 12000) {
+    const catalogResult = await getCatalog(deadline);
+    if (catalogResult.reason) return { reason: catalogResult.reason };
+    const venue = catalogResult.venues.find(row => row.id === candidate.exchangeId && row.name === candidate.venue);
+    const reference = referenceListing(candidate);
+    if (!venue || !reference || !fetchSecurity) return { reason: 'DEMO_REFERENCE_VENUE_UNVERIFIED' };
+    const { data } = await get('/search', { fields: FIELDS, pageSize: 10,
+      pageNumber: 1, internalSymbolFull: candidate.symbol }, deadline);
+    const matches = data?.items?.filter(row => row.internalSymbolFull === candidate.symbol);
+    const exact = data?.page === 1 && data.totalItems === data.items?.length && matches?.length === 1
+      ? listingOf(matches[0], venue, catalogResult.stockType, new Date(clock()).toISOString()) : null;
+    if (exact?.instrumentId !== candidate.instrumentId) return { reason: 'DEMO_EXACT_LISTING_UNVERIFIED' };
+    const [rates, stockData] = await Promise.all([
+      get('/instruments/rates', { instrumentIds: exact.instrumentId }, deadline),
+      fetchSecurity(reference)
+    ]);
+    const security = referenceSecurity(exact, reference, stockData);
+    const stock = Array.isArray(stockData?.data) && stockData.data.find(row => row?.symbol === reference.symbol && row.mic_code === reference.mic);
+    if (security?.type !== 'ORDINARY_SHARE') return { reason: 'DEMO_ORDINARY_SHARE_UNVERIFIED' };
+    return { listing: exact, security, referenceCurrency: stock.currency, quote: rateQuote(rates.data, exact.instrumentId) };
+  }
+
   async function run({ mode, watchlist = {}, allowedAssets = [], excludedAssets = [],
     positions = [], managedPositions = [], paperEvidence = {}, maxQuoteAgeMs = 30 * 60000 }) {
     const now = clock();
     const deadline = now + CYCLE_TIMEOUT_MS;
     const paperMode = ['PAPER', 'SHADOW'].includes(mode);
+    const demoMode = mode === 'DEMO';
     const discoveryDeadline = now + 20000;
-    const analysisDeadline = deadline - (paperMode ? 10000 : 0);
+    const analysisDeadline = deadline - (paperMode || demoMode ? 10000 : 0);
     const report = { observedAt: new Date(now).toISOString(), dataOrigin, executionAttempted: false,
       limits: { discovered: DISCOVER_LIMIT, analyzed: ANALYSIS_LIMIT }, venues: [], newListings: [], papers: [], proposals: [], analyses: [], managedQuotes: [],
       held: [], totals: { discovered: 0, analyzed: 0, deferred: 0, blocked: 0 }, etfs: { policy: 'SEPARATE_FROM_ORDINARY_EQUITIES', held: [] } };
@@ -312,10 +335,12 @@ function createWorldEquityUniverse({ request, analyze, eligibilityRegistry, mark
       report.analyses.push({ ...row, ...result, held: heldIds.has(row.instrumentId) });
     }
 
-    const candidate = paperMode ? report.analyses.find(row => !row.reason && row.category === 'STOCK' && !heldIds.has(row.instrumentId) &&
+    const candidates = paperMode || demoMode ? report.analyses.filter(row => !row.reason && row.category === 'STOCK' && !heldIds.has(row.instrumentId) &&
       !trackedIds.has(row.instrumentId) && !Object.hasOwn(watchlist, row.symbol) &&
-      !allowedAssets.includes(row.symbol) && !excludedAssets.includes(row.symbol)) : null;
-    if (candidate) {
+      !allowedAssets.includes(row.symbol) && !excludedAssets.includes(row.symbol)) : [];
+    if (demoMode) report.demoListings = candidates.slice(0, 5);
+    const candidate = candidates[0];
+    if (paperMode && candidate) {
       const { data, reason } = await get('/search', { fields: FIELDS, pageSize: 10,
         pageNumber: 1, internalSymbolFull: candidate.symbol }, deadline);
       const matching = Array.isArray(data?.items) ? data.items.filter(row =>
@@ -381,6 +406,7 @@ function createWorldEquityUniverse({ request, analyze, eligibilityRegistry, mark
 
   return {
     status: () => lastReport,
+    verifyDemoListing,
     cycle(options) {
       if (running) return running;
       running = run(options).then(report => { lastReport = report; return report; })

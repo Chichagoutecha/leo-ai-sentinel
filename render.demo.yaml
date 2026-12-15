@@ -1,0 +1,26 @@
+services:
+  - type: worker
+    name: leo-ai-sentinel-demo
+    runtime: node
+    plan: 0.5c-512mb
+    autoDeployTrigger: 'off'
+    buildCommand: npm ci
+    # Keep a shell available for manual rehearsals. No trading scheduler starts here.
+    startCommand: >-
+      mountpoint -q /var/data &&
+      umask 077 &&
+      mkdir -p "$DEMO_REHEARSAL_JOURNAL_DIR" &&
+      exec sleep infinity
+    disk:
+      name: demo-journal
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: TRADING_MODE
+        value: DEMO
+      - key: ETORO_ACCOUNT_ENV
+        value: DEMO
+      - key: DEMO_REHEARSAL_ARMED
+        value: 'false'
+      - key: DEMO_REHEARSAL_JOURNAL_DIR
+        value: /var/data/rehearsal
