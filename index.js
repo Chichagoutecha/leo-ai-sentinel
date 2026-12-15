@@ -194,7 +194,9 @@ const DEMO_TRADING_ENABLED = TRADING_MODE === "DEMO";
 const LIVE_BUY_CONFIRMATION_CONFIGURED = process.env.LIVE_BUY_CONFIRMATION === "I_UNDERSTAND_LIVE_BUY_ORDERS";
 const DEMO_EXECUTION_ARMED = process.env.DEMO_EXECUTION_ARMED === "true";
 const LIVE_BUY_MAX_ORDER_USD = liveBuyMaxOrderUsd(process.env.LIVE_BUY_MAX_ORDER_USD);
-const OPENAI_MODEL = process.env.OPENAI_MODEL || "gpt-4.1-mini";
+const OPENAI_CONFIGURED_MODEL = process.env.OPENAI_MODEL || "gpt-4.1-mini";
+const loadedCostOptimizer = require.cache[require.resolve("./ai-cost-optimizer.js")]?.exports;
+const OPENAI_MODEL = loadedCostOptimizer?.effectiveModel(OPENAI_CONFIGURED_MODEL) ?? OPENAI_CONFIGURED_MODEL;
 
 // v10.10.1 — L'environnement du portefeuille est explicite.
 // En LIVE, le bot force toujours le portefeuille REAL et exige un armement séparé.
@@ -2291,6 +2293,7 @@ function compactLogForPersistence(log) {
     } : null,
     marketEvidence: log.marketEvidence || null,
     risk_reason: String(log.risk_reason || "").slice(0, 800),
+    analysis_failure_code: log.analysis_failure_code || null,
     execution: compactExecutionForPersistence(log.execution),
     error: log.error || null
   };
@@ -3310,6 +3313,7 @@ function summarizeWatchResult(result, runId, durationMs, saved) {
   const portfolio = result?.portfolioSummary || {};
   const council = agents.agentCouncil || runtimeState.lastAgentCouncil || {};
   const health = agents.healthAgent || {};
+  const riskSell = agents.riskSellIntelligenceAgent;
   return {
     version: VERSION,
     event: result?.skipped ? "WATCH_SKIPPED" : "WATCH_COMPLETED",
@@ -3336,6 +3340,12 @@ function summarizeWatchResult(result, runId, durationMs, saved) {
       approved_sells: council.summary?.approvedSells ?? null,
       vetoed: council.summary?.vetoed ?? null
     },
+    sell_review: riskSell ? {
+      status: riskSell.status,
+      candidates: (riskSell.sellCandidates || []).map(asset => ({
+        asset, recommendation: riskSell.assets?.[asset]?.recommendation || null
+      }))
+    } : null,
     health: {
       circuit_breaker_open: health.circuitBreakerOpen ?? null,
       reasons: health.reasons || []
@@ -3380,6 +3390,7 @@ function summarizeScanResult(result, runId, durationMs, saved) {
     skip_reason: result?.reason || null,
     error: result?.error || null,
     details: result?.details || null,
+    analysis_failure_code: result?.analysis_failure_code || null,
     decision: {
       action: decision.decision || "UNKNOWN",
       asset: decision.asset || "NONE",
@@ -3388,7 +3399,8 @@ function summarizeScanResult(result, runId, durationMs, saved) {
     },
     risk: {
       approved: risk.approved ?? false,
-      reason: risk.reason || null
+      reason: risk.reason || null,
+      code: risk.code || null
     },
     execution: summarizeExecution(result?.execution),
     state_saved: saved,
@@ -6367,6 +6379,7 @@ function envConfiguration() {
     legacyAutoTradeAllowed: ALLOW_LEGACY_AUTO_TRADE,
     explicitLiveRequired: true,
     openAiModel: OPENAI_MODEL,
+    openAiConfiguredModel: OPENAI_CONFIGURED_MODEL,
     scheduler: schedulerStatus(),
     memoryObservability: {
       warningPct: MEMORY_WARNING_PCT,
@@ -14362,6 +14375,11 @@ async function askDecisionAgent(portfolioSummary, marketSummary, trendSummary, s
         messages: [{ role: "system", content: PROMPT }, { role: "user", content: JSON.stringify(payload) }]
       });
     } catch (structuredError) {
+      // Retry with JSON object only when the provider rejects the response format.
+      const param = structuredError?.param || structuredError?.error?.param || "";
+      const code = structuredError?.code || structuredError?.error?.code;
+      if (structuredError?.status !== 400 || !(param === "response_format" || param.startsWith("response_format.")) ||
+          !["unsupported_value", "unsupported_parameter"].includes(code)) throw structuredError;
       response = await getOpenAIClient().chat.completions.create({
         model: OPENAI_MODEL,
         temperature: 0.1,
@@ -14369,12 +14387,18 @@ async function askDecisionAgent(portfolioSummary, marketSummary, trendSummary, s
         messages: [{ role: "system", content: PROMPT }, { role: "user", content: JSON.stringify(payload) }]
       });
     }
-    const raw = response.choices?.[0]?.message?.content || "{}";
-    const decision = JSON.parse(raw);
+    const choice = response.choices?.[0];
+    if (choice?.finish_reason !== "stop" || !choice.message?.content) {
+      throw Object.assign(new Error("Réponse de décision OpenAI incomplète."), { code: "AI_DECISION_INCOMPLETE" });
+    }
+    const decision = JSON.parse(choice.message.content);
+    if (!["BUY", "SELL", "HOLD"].includes(decision?.decision)) {
+      throw Object.assign(new Error("Réponse de décision OpenAI sans action valide."), { code: "AI_DECISION_INVALID" });
+    }
     noteServiceResult("ai", true);
     return decision;
   } catch (error) {
-    noteServiceResult("ai", false, error.message);
+    noteServiceResult("ai", false, loadedCostOptimizer?.safeError(error)?.message || "Analyse IA interrompue.");
     throw error;
   }
 }
@@ -14915,8 +14939,11 @@ async function scanMarket(source = "manual-scan") {
         aiDecisionCost = observed.cost;
       } else decisionRaw = await decide();
     } catch (error) {
-      addLog({ source, event: "AI_DECISION_ERROR", tradingMode: TRADING_MODE, error: error.message, foundationAgents: context.foundationAgents, memory: memoryStatus() });
-      return { version: VERSION, source, trading_mode: TRADING_MODE, error: "Erreur décision IA", details: error.message };
+      const rawCode = error?.code || error?.error?.code;
+      const analysisFailureCode = /^[a-z0-9_]{1,80}$/i.test(rawCode || "") ? rawCode : "AI_DECISION_FAILED";
+      const details = loadedCostOptimizer?.safeError(error)?.message || "Analyse IA interrompue.";
+      addLog({ source, event: "AI_DECISION_ERROR", tradingMode: TRADING_MODE, analysis_failure_code: analysisFailureCode, error: details, foundationAgents: context.foundationAgents, memory: memoryStatus() });
+      return { version: VERSION, source, trading_mode: TRADING_MODE, error: "Erreur décision IA", details, analysis_failure_code: analysisFailureCode };
     }
 
     const decisionAsset = String(decisionRaw?.asset || "NONE").toUpperCase();
@@ -20933,6 +20960,7 @@ module.exports = {
   isActiveExecutionStatus,
   EXECUTION_STATUS,
   buildPersistentState,
+  applyPersistentState,
   fitPersistentStateToBudget,
   persistentSectionSizes,
   compactOrderIntentsForPersistence,
@@ -20942,6 +20970,7 @@ module.exports = {
   serializedByteLength,
   dataIntegrityCheckForAsset,
   riskController,
+  askDecisionAgent,
   executePaperBuy,
   executePaperSell,
   executeBuy,

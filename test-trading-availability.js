@@ -170,3 +170,48 @@ test('automatic managed SELL preserves historical source provenance without cons
   assert.equal(sandbox.evaluateAutomaticTraderProposals(context, control, f.NOW).candidateUnavailable, true);
   assert.match(source, /!traderExecutionResult\?\.managedExitProposed/);
 });
+
+test('replays logged HOLD decisions separately from interrupted LIVE analysis', async () => {
+  const h = riskHarness();
+  // Compact Render results lack the original decision inputs and model reasoning.
+  for (const confidence of [50, 76, 98]) {
+    const report = h.riskController({ decision: 'HOLD', asset: 'NONE', confidence }, {}, {}, {}, {});
+    assert.equal(report.code, 'HOLD_CHOSEN');
+    assert.equal(report.approved, false);
+  }
+  const proposal = { decision: 'SELL', asset: 'TEST', confidence: 90, risk_check: 'passed' };
+  const marketGuard = h.isMarketRateTradable;
+  h.isMarketRateTradable = () => ({ ok: false, reason: 'Cotation simulée manquante' });
+  assert.equal(h.riskController(proposal, {}, {}, {}, {}).code, 'MARKET_RATE_INVALID');
+  h.isMarketRateTradable = marketGuard;
+  assert.equal(h.riskController(proposal, {}, {}, {}, {
+    healthAgent: { circuitBreakerOpen: true, reasons: ['AI_FAILURES'] }
+  }).code, 'HEALTH_CIRCUIT_OPEN');
+
+  const scanStart = source.indexOf('async function scanMarket(');
+  const block = source.slice(scanStart, source.indexOf('// v10.16 — Research Knowledge Layer', scanStart));
+  const scans = [];
+  let providerCode;
+  const sandbox = {
+    VERSION: 'fixture', TRADING_MODE: 'LIVE', runtimeState: {},
+    automaticRunDedupCheck: () => ({ skipped: false }),
+    markAutomaticRun() {}, buildRuntimeContext: async () => ({ foundationAgents: {} }),
+    askDecisionAgent: async () => { throw Object.assign(new Error('API unavailable'), { code: providerCode }); },
+    loadedCostOptimizer: { safeError: e => ({ message: e.message }) },
+    addLog: log => scans.push(log), memoryStatus: () => ({}), addAudit() {},
+    riskController() { assert.fail('An interrupted decision cannot reach risk approval'); },
+    processTraderExecution() { assert.fail('An interrupted decision cannot reach order routing'); },
+    executeControlledDecision() { assert.fail('An interrupted decision cannot reach the executor'); }
+  };
+  sandbox.global = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(block, sandbox);
+  for (providerCode of ['credit_balance_exhausted', 'OPENAI_CREDIT_BALANCE_EXHAUSTED', 'AI_MONTHLY_BUDGET_EXCEEDED']) {
+    const result = await sandbox.scanMarket('replayed-interruption');
+    assert.equal(result.analysis_failure_code, providerCode);
+    assert.equal(result.decision, undefined);
+    assert.equal(result.execution, undefined);
+    assert.equal(scans.at(-1).event, 'AI_DECISION_ERROR');
+    assert.equal(scans.at(-1).analysis_failure_code, providerCode);
+  }
+});

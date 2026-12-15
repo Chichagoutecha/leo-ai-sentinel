@@ -22,6 +22,9 @@ const UPSTASH_URL = String(process.env.UPSTASH_REDIS_REST_URL || '').replace(/\/
 const UPSTASH_TOKEN = String(process.env.UPSTASH_REDIS_REST_TOKEN || '');
 const REDIS = Boolean(UPSTASH_URL && UPSTASH_TOKEN);
 const KEY_PREFIX = String(process.env.AI_BUDGET_REDIS_PREFIX || 'leo:ai-cost');
+const CREDIT_BREAKER_KEY = `${KEY_PREFIX}:openai-credit-breaker`;
+const CREDIT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+const CREDIT_BREAKER_REASON = 'OPENAI_CREDIT_BALANCE_EXHAUSTED';
 
 const OriginalOpenAI = require('openai');
 const openAIPath = require.resolve('openai');
@@ -117,6 +120,15 @@ async function load() {
   loadPromise = (async () => {
     try {
       if (REDIS) {
+        try {
+          const until = Number(await redis(['GET', CREDIT_BREAKER_KEY]));
+          if (Number.isFinite(until) && until > Date.now()) {
+            providerBreakerUntil = until;
+            providerBreakerReason = CREDIT_BREAKER_REASON;
+          }
+        } catch (e) {
+          log('CREDIT_BREAKER_STORE_READ_FALLBACK', { error: safeError(e) }, 'warn');
+        }
         const raw = await redis(['GET', redisKey()]);
         state = raw ? normalize(JSON.parse(raw)) : freshState();
       } else state = normalize(state);
@@ -191,10 +203,13 @@ function cleanCache() {
 function budgetError(code, message, meta) {
   const e = new Error(message); e.name = 'LeoAICostBudgetError'; e.code = code; e.status = 429; e.leoAiCost = meta; return e;
 }
+function effectiveModel(configured) {
+  return ENABLED && (FORCE_PRIMARY || !configured) ? PRIMARY_MODEL : configured;
+}
 function optimizedParams(original = {}) {
   if (!ENABLED) return { ...original };
   const params = { ...original };
-  if (FORCE_PRIMARY || !params.model) params.model = PRIMARY_MODEL;
+  params.model = effectiveModel(params.model);
   const currentMax = Number(params.max_completion_tokens || params.max_tokens || 0);
   if (!currentMax || currentMax > MAX_COMPLETION_TOKENS) {
     params.max_completion_tokens = MAX_COMPLETION_TOKENS;
@@ -210,7 +225,12 @@ async function gate(params) {
   if (Date.now() < providerBreakerUntil) {
     const meta = { reason: 'PROVIDER_BREAKER', until: new Date(providerBreakerUntil).toISOString(), providerBreakerReason };
     state.blockedCalls++; state.daily.blockedCalls++; await save(); log('CALL_BLOCKED', meta, 'warn');
-    throw budgetError('AI_PROVIDER_TEMPORARILY_BLOCKED', 'Fournisseur IA temporairement bloqué après une erreur API; aucun ordre ne doit être créé sans analyse.', meta);
+    const messages = {
+      [CREDIT_BREAKER_REASON]: 'Solde de crédits OpenAI épuisé.',
+      OPENAI_QUOTA_EXCEEDED: 'Quota du fournisseur OpenAI atteint.',
+      OPENAI_RATE_LIMIT: 'Limite de débit temporaire OpenAI atteinte.'
+    };
+    throw budgetError(providerBreakerReason, messages[providerBreakerReason], meta);
   }
   const fp = fingerprint(params);
   if (fp && CACHE_MS > 0) {
@@ -272,11 +292,22 @@ async function failure(params, error) {
   await load();
   state.failedCalls++; state.daily.failedCalls++; state.lastErrorAt = iso();
   state.lastErrorCode = redactSecrets(error?.code || error?.error?.code || error?.status || 'UNKNOWN_ERROR');
-  const status = Number(error?.status || 0); const code = String(error?.code || error?.error?.code || '');
-  if (status === 429) {
-    const longQuota = /quota|credit|billing/i.test(`${code} ${error?.message || ''}`);
-    providerBreakerUntil = Date.now() + (longQuota ? 60 : 15) * 60 * 1000;
-    providerBreakerReason = longQuota ? 'OPENAI_QUOTA_OR_CREDITS' : 'OPENAI_RATE_LIMIT';
+  const code = error?.code || error?.error?.code;
+  const type = error?.type || error?.error?.type;
+  if (Number(error?.status) === 429 &&
+      (providerBreakerReason !== CREDIT_BREAKER_REASON || Date.now() >= providerBreakerUntil)) {
+    if (code === 'credit_balance_exhausted') {
+      providerBreakerReason = CREDIT_BREAKER_REASON;
+      providerBreakerUntil = Date.now() + CREDIT_COOLDOWN_MS;
+      if (REDIS) {
+        try { await redis(['SET', CREDIT_BREAKER_KEY, String(providerBreakerUntil), 'PX', CREDIT_COOLDOWN_MS]); }
+        catch (e) { log('CREDIT_BREAKER_STORE_WRITE_FALLBACK', { error: safeError(e) }, 'warn'); }
+      }
+    } else {
+      const quota = code === 'insufficient_quota' || type === 'insufficient_quota';
+      providerBreakerReason = quota ? 'OPENAI_QUOTA_EXCEEDED' : 'OPENAI_RATE_LIMIT';
+      providerBreakerUntil = Date.now() + (quota ? 60 : 15) * 60 * 1000;
+    }
   }
   await save();
   log('CALL_FAILED', { model: params?.model || null, error: safeError(error), providerBreakerReason, providerBreakerUntil: providerBreakerUntil ? new Date(providerBreakerUntil).toISOString() : null, monthCostUsd: money(state.monthCostUsd) }, 'warn');
@@ -298,7 +329,7 @@ class CostOptimizedOpenAI extends OriginalOpenAI {
       }
       if (g.cached) return g.cached;
       try {
-        const response = await create(params, requestOptions);
+        const response = await create(params, { ...requestOptions, maxRetries: 0 });
         await success(params, response, g.fp, g.reservedProjectedUsd);
         return response;
       } catch (e) {
@@ -342,4 +373,4 @@ log('STARTED', {
   liveExecutionArmedModified: false, strategyModified: false, etoroModified: false, secretsLogged: false
 });
 
-module.exports = { VERSION, prices, cost, estimateInput, projectedCallCost, optimizedParams, usage, redactSecrets, safeError };
+module.exports = { VERSION, prices, cost, estimateInput, projectedCallCost, effectiveModel, optimizedParams, usage, redactSecrets, safeError };
