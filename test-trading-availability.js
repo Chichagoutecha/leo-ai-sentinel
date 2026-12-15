@@ -193,7 +193,7 @@ test('replays logged HOLD decisions separately from interrupted LIVE analysis', 
   const scans = [];
   let providerCode;
   const sandbox = {
-    VERSION: 'fixture', TRADING_MODE: 'LIVE', runtimeState: {},
+    VERSION: 'fixture', TRADING_MODE: 'LIVE', SHADOW_NEWS_PRIORITY_ENABLED: false, runtimeState: {},
     automaticRunDedupCheck: () => ({ skipped: false }),
     markAutomaticRun() {}, buildRuntimeContext: async () => ({ foundationAgents: {} }),
     askDecisionAgent: async () => { throw Object.assign(new Error('API unavailable'), { code: providerCode }); },
