@@ -2,6 +2,7 @@
 const { randomUUID } = require('node:crypto');
 const model = require('./trader-observer');
 const ROOT = 'https://public-api.etoro.com/api/v1/user-info/people';
+const API = 'https://public-api.etoro.com';
 const DOCS = 'https://api-portal.etoro.com/api-reference/users-info/';
 function createTraderReadClient({ env = process.env, fetchImpl = global.fetch, clock = Date.now, timeoutMs = 8000, quotaStore, onQuotaChange = () => {} } = {}) {
   let credentials = [], generation = 0; const localQuota = { timestamps: [], blockedUntil: 0 };
@@ -14,7 +15,15 @@ function createTraderReadClient({ env = process.env, fetchImpl = global.fetch, c
   return { context, safeUsername,
     async read(kind, selector) {
       const ctx = context(); let source;
-      if (kind === 'profile' && model.validId(selector?.realCID)) source = `${ROOT}?cidList=${selector.realCID}`;
+      if (kind === 'popularRankings') {
+        source = `${API}/api/v2/portfolios/rankings?period=OneYearAgo&sort=-copiers&page=1&pageSize=5&popularInvestor=true`;
+      } else if (kind === 'securities' && Array.isArray(selector?.instrumentIds) &&
+          selector.instrumentIds.length > 0 && selector.instrumentIds.length <= 100 &&
+          selector.instrumentIds.every(model.validId)) {
+        const url = new URL('/api/v2/market-data/instruments', API);
+        url.search = new URLSearchParams({ instrumentsIds: selector.instrumentIds.join(','), pageSize: '100' });
+        source = url.toString();
+      } else if (kind === 'profile' && model.validId(selector?.realCID)) source = `${ROOT}?cidList=${selector.realCID}`;
       else if (['portfolio', 'performance', 'tradeStats'].includes(kind) && safeUsername(selector?.username)) source = `${ROOT}/${encodeURIComponent(selector.username)}/${({ portfolio: 'portfolio/live', performance: 'gain', tradeStats: 'tradeinfo?period=LastTwoYears' })[kind]}`;
       else return { status: 'UNAVAILABLE', reason: 'READ_NOT_ALLOWLISTED', source: null, data: null };
       const base = { source, collectedAt: new Date(clock()).toISOString(), context: ctx, httpStatus: null, effectiveAt: null, delaySeconds: null, missingFields: ['sourceUpdateTimestamp'], pagination: { mode: 'NOT_DOCUMENTED', pagesFetched: 0, complete: null } };
