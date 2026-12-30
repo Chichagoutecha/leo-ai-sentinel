@@ -1,0 +1,87 @@
+{
+  "asOf": "2026-12-30",
+  "portfolios": [
+    {
+      "name": "Core-Equity",
+      "source": "https://www.etoro.com/fr/smartportfolios/core-equity/portfolio",
+      "category": "ETF",
+      "symbols": [
+        "SASU.L",
+        "R1VL.L",
+        "R1GR.L",
+        "IUQA.L",
+        "IUIT.L",
+        "ISF.L",
+        "ISAC.L",
+        "IS3S.DE",
+        "IJPA.L",
+        "ICHN.NV",
+        "EXCH.NV",
+        "EWSP.AS",
+        "EMUU.L",
+        "CSUS.L",
+        "CSPX.L",
+        "CPXJ.L",
+        "CCAU.L",
+        "AINF.NV"
+      ]
+    },
+    {
+      "name": "BigTech",
+      "source": "https://www.etoro.com/fr/smartportfolios/bigtech/portfolio",
+      "category": "STOCK",
+      "symbols": [
+        "UBER",
+        "TSM",
+        "NOW",
+        "NFLX",
+        "MU",
+        "MRVL",
+        "META",
+        "LRCX",
+        "INTC",
+        "GOOGL",
+        "DDOG",
+        "CRM",
+        "AVGO",
+        "APP",
+        "AMAT",
+        "AAPL"
+      ]
+    },
+    {
+      "name": "GoldWorldWide",
+      "source": "https://www.etoro.com/fr/smartportfolios/goldworldwide/portfolio",
+      "category": "STOCK",
+      "symbols": [
+        "WPM",
+        "RGLD",
+        "PAAS",
+        "NST.ASX",
+        "NEM",
+        "KGC",
+        "IAG.US",
+        "HL",
+        "FNV",
+        "EXK",
+        "EQX",
+        "CDE",
+        "BTG.US",
+        "AU",
+        "AGI",
+        "AG",
+        "AEM",
+        "2899.HK",
+        "1818.HK"
+      ]
+    },
+    {
+      "name": "GoldWorldWide",
+      "source": "https://www.etoro.com/fr/smartportfolios/goldworldwide/portfolio",
+      "category": "ETC",
+      "symbols": [
+        "WGLD.L"
+      ]
+    }
+  ]
+}
