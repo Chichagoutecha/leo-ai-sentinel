@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const m = require('./trader-observer');
-const { ROOT, createTraderReadClient, createTraderObserver } = require('./etoro-trader-observer');
+const { ROOT, createTraderReadClient, createTraderObserver, discoverPopularInvestorCandidates } = require('./etoro-trader-observer');
 const start = Date.parse('2026-10-30T12:00:00Z');
 const position = { positionId: 7, instrumentId: 1001, isBuy: true, openTimestamp: '2026-10-01T12:00:00Z', openRate: 100, investmentPct: 20, leverage: 1 };
 const portfolio = () => ({ positions: [structuredClone(position)], socialTrades: [] });
@@ -225,4 +225,103 @@ test('429 cooldown survives persistence that replaces the quota object', async (
   await client.read('profile', { realCID: 1 });
   assert.equal(saved.blockedUntil, start + 60000);
   assert.equal((await client.read('profile', { realCID: 1 })).reason, 'READ_QUOTA_OR_COOLDOWN');
+});
+
+const popularClock = () => Date.parse('2026-12-30T12:00:00Z');
+const rankedTrader = cid => ({ cid, username: 'investor' + cid, type: 'trader', copiers: 100 - cid });
+const popularPosition = (positionId, instrumentId, extra = {}) => ({
+  positionId, instrumentId, isBuy: true, leverage: 1, openTimestamp: '2026-12-26T14:00:00Z', ...extra
+});
+const popularSecurity = (instrumentId, symbol, type) => ({ instrumentId, symbol, type });
+
+test('uses official read endpoints and counts unique investors for recent direct long instruments', async () => {
+  const calls = [];
+  const env = { ETORO_API_KEY: 'test-app', ETORO_USER_KEY: 'test-user' };
+  const fetchImpl = async (input, request) => {
+    const url = new URL(input);
+    calls.push(url.pathname);
+    assert.equal(url.origin, 'https://public-api.etoro.com');
+    assert.equal(request.method, 'GET');
+    assert.equal(request.redirect, 'error');
+    if (url.pathname.endsWith('/rankings')) {
+      assert.equal(url.searchParams.get('sort'), '-copiers');
+      assert.equal(url.searchParams.get('popularInvestor'), 'true');
+      assert.equal(url.searchParams.get('pageSize'), '5');
+      return Response.json({ results: [1, 2, 3, 4, 5].map(rankedTrader) });
+    }
+    if (url.pathname.endsWith('/investor1/portfolio/live')) {
+      return Response.json({
+        positions: [popularPosition(1, 10), popularPosition(2, 10), popularPosition(3, 20),
+          popularPosition(4, 30, { isBuy: false }), popularPosition(5, 40, { leverage: 2 }),
+          popularPosition(6, 50, { openTimestamp: '2026-11-18T12:00:00Z' }),
+          popularPosition(7, 60, { openTimestamp: '2027-01-01T10:00:00Z' }),
+          popularPosition(8, 70, { parentPositionId: 300 }), popularPosition(9, 80)],
+        socialTrades: [{ socialTradeId: 123, positions: [popularPosition(10, 90)] }]
+      });
+    }
+    if (url.pathname.endsWith('/portfolio/live')) {
+      return Response.json({ positions: url.pathname.includes('/investor2/') ? [popularPosition(11, 10)] : [] });
+    }
+    assert.equal(url.pathname, '/api/v2/market-data/instruments');
+    assert.equal(url.searchParams.get('instrumentsIds'), '10,20,80');
+    return Response.json({ results: [
+      popularSecurity(80, 'BTC', 'Crypto'), popularSecurity(20, 'ETF.L', 'ETF'), popularSecurity(10, 'STOCK.PA', 'Stocks')
+    ], pagination: { hasNext: false } });
+  };
+  const report = await discoverPopularInvestorCandidates({
+    client: createTraderReadClient({ env, clock: popularClock, fetchImpl }), clock: popularClock
+  });
+  assert.equal(report.status, 'COLLECTED');
+  assert.equal(calls.length, 7);
+  assert.deepEqual(report.analysisCandidates.map(({ symbol, category }) => [symbol, category]),
+    [['STOCK.PA', 'STOCK'], ['ETF.L', 'ETF']]);
+  assert.equal(report.instruments[0].investorCount, 2);
+  assert.equal(report.instruments[1].investorCount, 1);
+  assert.equal(report.instruments[0].latestReportedOpenAt, '2026-12-26T14:00:00.000Z');
+  assert.equal(report.executionAttempted, false);
+});
+
+test('stops collecting on a provider quota response and returns no export', async () => {
+  const calls = [];
+  const client = {
+    async read(kind, selector) {
+      calls.push(kind);
+      if (kind === 'popularRankings') return { data: { results: [rankedTrader(1), rankedTrader(2), rankedTrader(3)] } };
+      if (selector.cid === 1) return { data: { positions: [popularPosition(1, 10)] } };
+      return { data: null, reason: 'PROVIDER_QUOTA' };
+    }
+  };
+  const report = await discoverPopularInvestorCandidates({ client, clock: popularClock });
+  assert.deepEqual(calls, ['popularRankings', 'portfolio', 'portfolio']);
+  assert.equal(report.reason, 'PROVIDER_QUOTA');
+  assert.deepEqual(report.unresolvedInstrumentIds, [10]);
+  assert.deepEqual(report.analysisCandidates, []);
+});
+
+test('continues past inaccessible profiles and rejects ambiguous catalogue identities', async () => {
+  const client = {
+    async read(kind, selector) {
+      if (kind === 'popularRankings') return { data: { results: [rankedTrader(1), rankedTrader(2), rankedTrader(3)] } };
+      if (kind === 'securities') return { data: { results: [
+        popularSecurity(10, 'ABC', 'Stocks'), popularSecurity(20, 'ABC', 'ETF'), popularSecurity(30, 'SAFE', 'ETF'),
+        popularSecurity(40, 'FIRST', 'Stocks'), popularSecurity(40, 'SECOND', 'Stocks')
+      ] } };
+      if (selector.cid === 2) return { data: null, reason: 'FORBIDDEN_PRIVACY_UNPROVEN' };
+      return { data: { positions: [popularPosition(1, 10), popularPosition(2, 20), popularPosition(3, 30), popularPosition(4, 40)] } };
+    }
+  };
+  const report = await discoverPopularInvestorCandidates({ client, clock: popularClock });
+  assert.equal(report.status, 'PARTIAL');
+  assert.equal(report.investors[2].status, 'VISIBLE');
+  assert.deepEqual(report.unresolvedInstrumentIds, [40]);
+  assert.deepEqual(report.ambiguousSymbols, ['ABC']);
+  assert.deepEqual(report.analysisCandidates.map(row => row.symbol), ['SAFE']);
+});
+
+test('without credentials the report is unavailable and makes zero network requests', async () => {
+  const client = createTraderReadClient({ env: {}, popularClock, fetchImpl: async () => assert.fail('Unexpected GET') });
+  const report = await discoverPopularInvestorCandidates({ client, clock: popularClock });
+  assert.equal(report.status, 'UNAVAILABLE');
+  assert.equal(report.reason, 'CREDENTIALS_ABSENT');
+  assert.deepEqual(report.analysisCandidates, []);
 });
